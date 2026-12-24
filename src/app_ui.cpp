@@ -267,9 +267,10 @@ void AppUI::RefreshHistoryFileList() {
 void AppUI::LoadHistoryFile(const std::wstring& path) {
     LoadedLogSession loaded{};
     if (TelemetryRecorder::LoadLogFile(path, loaded)) {
-        histSession_        = std::move(loaded);
-        histLoaded_         = true;
-        histSelectedEntity_ = -1;
+        histSession_           = std::move(loaded);
+        histLoaded_            = true;
+        histSelectedEntity_    = -1;
+        histSelectedMetricKey_.clear();
     }
 }
 
@@ -559,6 +560,11 @@ void AppUI::OnLButtonDown(float dipX, float dipY) {
                     break;
                 case kActHistSelectEntity:
                     histSelectedEntity_ = std::stoi(it->payload);
+                    histSelectedMetricKey_.clear();
+                    break;
+                case kActHistSelectMetric:
+                    if (histSelectedMetricKey_ == it->payload) histSelectedMetricKey_.clear();
+                    else                                       histSelectedMetricKey_ = it->payload;
                     break;
                 case kActFilterAll:
                     categoryFilter_ = -1;
@@ -1040,26 +1046,169 @@ void AppUI::DrawHistoryPage(float width, float height) {
         drawScopePill(histSession_.entities[i].name, static_cast<int>(i));
     }
 
-    y += 34.0f;
+    y += 32.0f;
+
+    // 2b. Recorded OS / BIOS / Hardware & Driver Metadata Bar + Clickable Extra Metric Pills
+    const LogEntitySeries* selEnt =
+        (histSelectedEntity_ >= 0 && histSelectedEntity_ < static_cast<int>(histSession_.entities.size()))
+            ? &histSession_.entities[static_cast<size_t>(histSelectedEntity_)]
+            : nullptr;
+
+    if (!selEnt && !histSession_.systemInfo.empty()) {
+        std::wstring sysLine;
+        for (const auto& kv : histSession_.systemInfo) {
+            if (!sysLine.empty()) sysLine += L"   |   ";
+            sysLine += kv.label + L": " + kv.value;
+        }
+        D2D1_RECT_F sysBar = D2D1::RectF(mainL, y, mainR, y + 26.0f);
+        DrawRoundedRect(sysBar, 7.0f, theme_.bgSurface, theme_.border, 1.0f);
+        DrawTextLine(sysLine, D2D1::RectF(sysBar.left + 10, sysBar.top, sysBar.right - 10, sysBar.bottom),
+                     fmtSmall_, theme_.textSecondary);
+        y += 32.0f;
+    } else if (selEnt) {
+        if (!selEnt->metadata.empty()) {
+            std::wstring metaLine;
+            for (const auto& kv : selEnt->metadata) {
+                if (!metaLine.empty()) metaLine += L"   |   ";
+                metaLine += kv.label + L": " + kv.value;
+            }
+            D2D1_RECT_F metaBar = D2D1::RectF(mainL, y, mainR, y + 26.0f);
+            DrawRoundedRect(metaBar, 7.0f, theme_.bgSurface, theme_.border, 1.0f);
+            DrawTextLine(metaLine, D2D1::RectF(metaBar.left + 10, metaBar.top, metaBar.right - 10, metaBar.bottom),
+                         fmtSmall_, theme_.textSecondary);
+            y += 30.0f;
+        }
+        if (!selEnt->extraMetrics.empty()) {
+            float mx = mainL;
+            DrawTextLine(L"Metrics:", D2D1::RectF(mx, y, mx + 52, y + 24), fmtSmall_, theme_.textMuted);
+            mx += 54.0f;
+            for (const auto& em : selEnt->extraMetrics) {
+                float pw = std::clamp(static_cast<float>(em.label.size()) * 6.8f + 18.0f, 64.0f, 146.0f);
+                if (mx + pw > mainR) break;
+                D2D1_RECT_F mr = D2D1::RectF(mx, y, mx + pw, y + 24.0f);
+                bool sel = (histSelectedMetricKey_ == em.key);
+                bool hov = !menuOpen_ && mouseInside_ && PtInRectF(mr, mouseX_, mouseY_);
+                DrawRoundedRect(mr, 12.0f, sel ? theme_.bgPillActive : (hov ? theme_.bgSurfaceHover : theme_.bgPillIdle),
+                                sel ? D2D1::ColorF(0, 0, 0, 0) : theme_.border, 1.0f);
+                DrawTextLine(em.label, mr, fmtSmall_, sel ? theme_.textOnAccent : theme_.textPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+                hitButtons_.push_back({mr, kActHistSelectMetric, em.key});
+                mx += pw + 5.0f;
+            }
+            y += 30.0f;
+        }
+    }
 
     // 3. Charts & Visual Flows Grid
-    const std::vector<LogSeriesPoint>& activePts =
-        (histSelectedEntity_ >= 0 && histSelectedEntity_ < static_cast<int>(histSession_.entities.size()))
-            ? histSession_.entities[static_cast<size_t>(histSelectedEntity_)].points
-            : histSession_.overviewPoints;
+    const std::vector<LogSeriesPoint>& activePts = selEnt ? selEnt->points : histSession_.overviewPoints;
 
-    float availH = std::max(260.0f, height - y - 16.0f);
+    const LogEntitySeries::LogMetricSeries* activeExtra = nullptr;
+    if (selEnt && !histSelectedMetricKey_.empty()) {
+        for (const auto& em : selEnt->extraMetrics) {
+            if (em.key == histSelectedMetricKey_) { activeExtra = &em; break; }
+        }
+    }
+
+    float availH = std::max(240.0f, height - y - 16.0f);
     float gap    = 12.0f;
-    float topH   = (availH - gap) * 0.52f;
+    float topH   = (availH - gap) * 0.54f;
     float botH   = availH - gap - topH;
     float halfW  = (mainW - gap) * 0.5f;
 
     // Top-Left: Full-Period Data Flow Timeline (To & Fro)
     DrawHistoryTimelineChart(D2D1::RectF(mainL, y, mainL + halfW, y + topH), activePts, true);
-    // Top-Right: Full-Period Utilization, Power & Temp Timeline
-    DrawHistoryTimelineChart(D2D1::RectF(mainL + halfW + gap, y, mainR, y + topH), activePts, false);
+    // Top-Right: Selected Recorded Developer Metric (if clicked) OR Util/Power/Temp Timeline
+    if (activeExtra) {
+        DrawHistoryMetricChart(D2D1::RectF(mainL + halfW + gap, y, mainR, y + topH), *activeExtra);
+    } else {
+        DrawHistoryTimelineChart(D2D1::RectF(mainL + halfW + gap, y, mainR, y + topH), activePts, false);
+    }
     // Bottom Full: Visual Data & Power Flow Breakdown Bars
     DrawHistoryFlowBars(D2D1::RectF(mainL, y + topH + gap, mainR, y + topH + gap + botH));
+}
+
+void AppUI::DrawHistoryMetricChart(const D2D1_RECT_F& card, const LogEntitySeries::LogMetricSeries& ms) {
+    DrawRoundedRect(card, 10.0f, theme_.bgSurface, theme_.bgPillActive, 1.5f);
+
+    std::wstring hdr = ms.label + L"  (Peak: " + FormatMetricValue(ms.peakVal, ms.unit, true, useBitsPerSec_, useFahrenheit_) +
+                       L" | Avg: " + FormatMetricValue(ms.avgVal, ms.unit, true, useBitsPerSec_, useFahrenheit_) + L")";
+    DrawTextLine(hdr, D2D1::RectF(card.left + 14, card.top + 8, card.right - 14, card.top + 30),
+                 fmtHeading_, theme_.textAccent);
+
+    D2D1_RECT_F plot = D2D1::RectF(card.left + 72.0f, card.top + 36.0f, card.right - 14.0f, card.bottom - 24.0f);
+    DrawRoundedRect(plot, 6.0f, theme_.bgChart, theme_.gridLine, 1.0f);
+
+    if (ms.values.size() < 2) {
+        DrawTextLine(L"Waiting for more recorded samples...", plot, fmtBody_, theme_.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        return;
+    }
+
+    double yMax = (ms.unit == MetricUnit::Percent) ? 100.0 : NiceUpperBound(ms.peakVal * 1.2, 1.0);
+    float plotW = plot.right - plot.left;
+    float plotH = plot.bottom - plot.top;
+
+    for (int i = 0; i <= 4; ++i) {
+        float frac = static_cast<float>(i) / 4.0f;
+        float gy = plot.bottom - frac * plotH;
+        if (i > 0 && i < 4) {
+            brush_->SetColor(theme_.gridLine);
+            rt_->DrawLine(D2D1::Point2F(plot.left, gy), D2D1::Point2F(plot.right, gy), brush_, 1.0f);
+        }
+        DrawTextLine(FormatMetricValue(yMax * frac, ms.unit, true, useBitsPerSec_, useFahrenheit_),
+                     D2D1::RectF(card.left + 4.0f, gy - 8.0f, plot.left - 6.0f, gy + 8.0f),
+                     fmtSmall_, theme_.textMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+
+    size_t n = ms.values.size();
+    DrawTextLine(FormatEpochTime(ms.epochs.front()), D2D1::RectF(plot.left, plot.bottom + 2, plot.left + 70, card.bottom - 2), fmtSmall_, theme_.textMuted);
+    DrawTextLine(FormatEpochTime(ms.epochs[n / 2]),  D2D1::RectF(plot.left + plotW * 0.5f - 35, plot.bottom + 2, plot.left + plotW * 0.5f + 35, card.bottom - 2), fmtSmall_, theme_.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawTextLine(FormatEpochTime(ms.epochs.back()),  D2D1::RectF(plot.right - 70, plot.bottom + 2, plot.right, card.bottom - 2), fmtSmall_, theme_.textMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+    size_t step = std::max<size_t>(1, n / 360);
+    ID2D1PathGeometry* areaGeo = nullptr;
+    ID2D1PathGeometry* lineGeo = nullptr;
+    if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&areaGeo)) && SUCCEEDED(d2dFactory_->CreatePathGeometry(&lineGeo))) {
+        ID2D1GeometrySink* areaSink = nullptr;
+        ID2D1GeometrySink* lineSink = nullptr;
+        areaGeo->Open(&areaSink); lineGeo->Open(&lineSink);
+        float lastX = plot.left;
+        for (size_t i = 0; i < n; i += step) {
+            float px = plot.left + (static_cast<float>(i) / static_cast<float>(n - 1)) * plotW;
+            float py = plot.bottom - static_cast<float>(std::clamp(ms.values[i] / yMax, 0.0, 1.0)) * plotH;
+            if (i == 0) {
+                areaSink->BeginFigure(D2D1::Point2F(px, plot.bottom), D2D1_FIGURE_BEGIN_FILLED);
+                areaSink->AddLine(D2D1::Point2F(px, py));
+                lineSink->BeginFigure(D2D1::Point2F(px, py), D2D1_FIGURE_BEGIN_HOLLOW);
+            } else {
+                areaSink->AddLine(D2D1::Point2F(px, py));
+                lineSink->AddLine(D2D1::Point2F(px, py));
+            }
+            lastX = px;
+        }
+        areaSink->AddLine(D2D1::Point2F(lastX, plot.bottom));
+        areaSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        lineSink->EndFigure(D2D1_FIGURE_END_OPEN);
+        areaSink->Close(); lineSink->Close();
+        SafeRelease(areaSink); SafeRelease(lineSink);
+        brush_->SetColor(theme_.seriesToFill); rt_->FillGeometry(areaGeo, brush_);
+        brush_->SetColor(theme_.seriesTo);     rt_->DrawGeometry(lineGeo, brush_, 2.0f);
+    }
+    SafeRelease(areaGeo); SafeRelease(lineGeo);
+
+    if (!menuOpen_ && mouseInside_ && PtInRectF(plot, mouseX_, mouseY_)) {
+        float rel = std::clamp((mouseX_ - plot.left) / plotW, 0.0f, 1.0f);
+        size_t idx = std::min(n - 1, static_cast<size_t>(std::round(rel * static_cast<float>(n - 1))));
+        float cx = plot.left + rel * plotW;
+        brush_->SetColor(theme_.borderStrong);
+        rt_->DrawLine(D2D1::Point2F(cx, plot.top), D2D1::Point2F(cx, plot.bottom), brush_, 1.0f);
+
+        float tw = 160.0f, th = 42.0f;
+        float tx = (cx + tw + 10.0f < plot.right) ? (cx + 8.0f) : (cx - tw - 8.0f);
+        float ty = plot.top + 6.0f;
+        DrawRoundedRect(D2D1::RectF(tx, ty, tx + tw, ty + th), 6.0f, theme_.tooltipBg, theme_.tooltipBorder, 1.0f);
+        DrawTextLine(FormatEpochTime(ms.epochs[idx]), D2D1::RectF(tx + 8, ty + 4, tx + tw - 8, ty + 18), fmtSmall_, theme_.textMuted);
+        DrawTextLine(FormatMetricValue(ms.values[idx], ms.unit, true, useBitsPerSec_, useFahrenheit_),
+                     D2D1::RectF(tx + 8, ty + 18, tx + tw - 8, ty + 36), fmtMono_, theme_.seriesTo);
+    }
 }
 
 void AppUI::DrawHistoryTimelineChart(const D2D1_RECT_F& card, const std::vector<LogSeriesPoint>& pts, bool isDataMode) {

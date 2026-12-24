@@ -44,9 +44,77 @@ std::wstring Utf8ToWide(const std::string& s) {
 std::string SanitizeField(const std::wstring& ws) {
     std::string s = WideToUtf8(ws);
     for (char& ch : s) {
-        if (ch == '|' || ch == '\r' || ch == '\n') ch = ' ';
+        if (ch == '|' || ch == '\r' || ch == '\n' || ch == ';' || ch == '=') ch = ' ';
     }
     return s;
+}
+
+std::wstring ReadRegStr(HKEY root, const wchar_t* subKey, const wchar_t* valName) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return L"";
+    wchar_t buf[256]{};
+    DWORD sz = sizeof(buf);
+    std::wstring res;
+    if (RegQueryValueExW(hKey, valName, nullptr, nullptr, reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
+        res = buf;
+    }
+    RegCloseKey(hKey);
+    return res;
+}
+
+DWORD ReadRegDword(HKEY root, const wchar_t* subKey, const wchar_t* valName, DWORD defVal = 0) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) return defVal;
+    DWORD val = defVal, sz = sizeof(val);
+    RegQueryValueExW(hKey, valName, nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &sz);
+    RegCloseKey(hKey);
+    return val;
+}
+
+std::string CollectSystemMetadataBlock() {
+    std::string out;
+    auto addSys = [&](const char* k, const std::wstring& v) {
+        if (v.empty()) return;
+        out += "SYS|";
+        out += k;
+        out += "|";
+        out += SanitizeField(v);
+        out += "\n";
+    };
+
+    wchar_t compName[128]{};
+    DWORD cnLen = 128;
+    if (GetComputerNameW(compName, &cnLen)) addSys("Computer Name", compName);
+
+    const wchar_t* cvKey = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    std::wstring prod    = ReadRegStr(HKEY_LOCAL_MACHINE, cvKey, L"ProductName");
+    std::wstring dispVer = ReadRegStr(HKEY_LOCAL_MACHINE, cvKey, L"DisplayVersion");
+    std::wstring build   = ReadRegStr(HKEY_LOCAL_MACHINE, cvKey, L"CurrentBuildNumber");
+    DWORD        ubr     = ReadRegDword(HKEY_LOCAL_MACHINE, cvKey, L"UBR", 0);
+    DWORD        instTs  = ReadRegDword(HKEY_LOCAL_MACHINE, cvKey, L"InstallDate", 0);
+
+    if (!prod.empty())    addSys("OS Edition", prod);
+    if (!dispVer.empty()) addSys("OS Feature Version", dispVer);
+    if (!build.empty()) {
+        addSys("OS Build (Last Update Patch)", build + L"." + std::to_wstring(ubr));
+    }
+    if (instTs > 0) {
+        std::time_t tt = static_cast<std::time_t>(instTs);
+        struct tm lt{};
+        localtime_s(&lt, &tt);
+        wchar_t dBuf[32];
+        swprintf_s(dBuf, L"%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+        addSys("OS Install Date", dBuf);
+    }
+
+    const wchar_t* biosKey = L"HARDWARE\\DESCRIPTION\\System\\BIOS";
+    addSys("System Manufacturer", ReadRegStr(HKEY_LOCAL_MACHINE, biosKey, L"SystemManufacturer"));
+    addSys("System Model",        ReadRegStr(HKEY_LOCAL_MACHINE, biosKey, L"SystemProductName"));
+    addSys("BIOS Vendor",         ReadRegStr(HKEY_LOCAL_MACHINE, biosKey, L"BIOSVendor"));
+    addSys("BIOS Version",        ReadRegStr(HKEY_LOCAL_MACHINE, biosKey, L"BIOSVersion"));
+    addSys("BIOS Release Date",   ReadRegStr(HKEY_LOCAL_MACHINE, biosKey, L"BIOSReleaseDate"));
+    addSys("Baseboard",           ReadRegStr(HKEY_LOCAL_MACHINE, biosKey, L"BaseBoardProduct"));
+    return out;
 }
 
 void EnsureDirectoryRecursive(const std::wstring& path) {
@@ -132,6 +200,8 @@ void TelemetryRecorder::CloseFileLocked() {
     }
     fileHandle_ = nullptr;
     activelyWriting_.store(false, std::memory_order_relaxed);
+    emittedMetaKeys_.clear();
+    emittedMdefKeys_.clear();
 }
 
 bool TelemetryRecorder::EnsureFileOpenLocked(int64_t nowEpochSec) {
@@ -177,15 +247,17 @@ bool TelemetryRecorder::EnsureFileOpenLocked(int64_t nowEpochSec) {
     sessionStartSec_ = nowEpochSec;
     activelyWriting_.store(true, std::memory_order_relaxed);
 
-    // Write file header line
+    // Write file header line (PTLOG v2) + OS/BIOS/Last-Update metadata once
     char hdr[128];
-    int n = snprintf(hdr, sizeof(hdr), "PTLOG|1|%lld|%u\n",
+    int n = snprintf(hdr, sizeof(hdr), "PTLOG|2|%lld|%u\n",
                      static_cast<long long>(nowEpochSec), maxHours_.load(std::memory_order_relaxed));
-    if (n > 0) {
-        DWORD written = 0;
-        WriteFile(h, hdr, static_cast<DWORD>(n), &written, nullptr);
-        FlushFileBuffers(h);
-    }
+    std::string initBlock;
+    if (n > 0) initBlock.append(hdr, static_cast<size_t>(n));
+    initBlock += CollectSystemMetadataBlock();
+
+    DWORD written = 0;
+    WriteFile(h, initBlock.data(), static_cast<DWORD>(initBlock.size()), &written, nullptr);
+    FlushFileBuffers(h);
 
     PruneOldLogsLocked(nowEpochSec);
     return true;
@@ -256,6 +328,62 @@ void TelemetryRecorder::RecordSnapshot(const std::vector<PortInfo>& ports, const
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!EnsureFileOpenLocked(epochSec)) return;
+
+    auto emitMetaOnce = [&](const std::string& entId, const std::wstring& label, const std::wstring& val) {
+        if (label.empty() || val.empty() || val == L"N/A") return;
+        std::string keySig = entId + "|" + SanitizeField(label) + "|" + SanitizeField(val);
+        if (std::find(emittedMetaKeys_.begin(), emittedMetaKeys_.end(), keySig) != emittedMetaKeys_.end()) return;
+        emittedMetaKeys_.push_back(keySig);
+        buf += "META|" + keySig + "\n";
+    };
+
+    auto emitMetricTracks = [&](const std::string& entId, const std::vector<MetricTrack>& tracks) {
+        if (tracks.empty()) return;
+        std::string mvLine;
+        for (const auto& mt : tracks) {
+            if (mt.values.empty() || !mt.valid.back()) continue;
+            std::string mKey = SanitizeField(mt.key);
+            std::string defSig = entId + "|" + mKey;
+            if (std::find(emittedMdefKeys_.begin(), emittedMdefKeys_.end(), defSig) == emittedMdefKeys_.end()) {
+                emittedMdefKeys_.push_back(defSig);
+                char defBuf[256];
+                int dn = snprintf(defBuf, sizeof(defBuf), "MDEF|%s|%s|%s|%u\n",
+                                  entId.c_str(), mKey.c_str(), SanitizeField(mt.label).c_str(),
+                                  static_cast<unsigned>(mt.unit));
+                if (dn > 0) buf.append(defBuf, static_cast<size_t>(dn));
+            }
+            char vBuf[96];
+            int vn = snprintf(vBuf, sizeof(vBuf), "%s=%.3f;", mKey.c_str(), mt.values.back());
+            if (vn > 0) mvLine.append(vBuf, static_cast<size_t>(vn));
+        }
+        if (!mvLine.empty()) {
+            buf += "MV|" + entId + "|" + mvLine + "\n";
+        }
+    };
+
+    // Emit static hardware/driver metadata (Driver Version, Driver Date, Firmware, Serial, SMBIOS, etc.)
+    // once per session (or automatically if any value changes!) + all live developer metrics!
+    for (const auto& c : sysComps) {
+        std::string eid = SanitizeField(c.id);
+        for (const auto& st : c.details) {
+            if (st.metricKey.empty()) {
+                emitMetaOnce(eid, st.label, st.value);
+            }
+        }
+        emitMetricTracks(eid, c.metricTracks);
+    }
+    for (const auto& p : ports) {
+        if (!p.active && !p.current.hasDataTo && !p.current.hasDataFro && !p.current.hasPower) continue;
+        std::string eid = SanitizeField(p.id);
+        emitMetaOnce(eid, L"Connected Device", p.connectedDevice);
+        emitMetaOnce(eid, L"Hardware Spec",    p.hardwareSpec);
+        for (const auto& st : p.details) {
+            if (st.metricKey.empty()) {
+                emitMetaOnce(eid, st.label, st.value);
+            }
+        }
+        emitMetricTracks(eid, p.metricTracks);
+    }
 
     HANDLE h = static_cast<HANDLE>(fileHandle_);
     DWORD written = 0;
@@ -344,7 +472,64 @@ bool TelemetryRecorder::LoadLogFile(const std::wstring& filePath, LoadedLogSessi
         auto parts = SplitPipe(line);
         if (parts.empty()) continue;
 
-        if (parts[0] == "T" && parts.size() >= 2) {
+        if (parts[0] == "SYS" && parts.size() >= 3) {
+            out.systemInfo.push_back({ Utf8ToWide(parts[1]), Utf8ToWide(parts[2]), L"" });
+        } else if (parts[0] == "META" && parts.size() >= 4) {
+            auto it = entityIndex.find(parts[1]);
+            if (it != entityIndex.end()) {
+                auto& meta = out.entities[it->second].metadata;
+                std::wstring k = Utf8ToWide(parts[2]);
+                std::wstring v = Utf8ToWide(parts[3]);
+                bool updated = false;
+                for (auto& kv : meta) {
+                    if (kv.label == k) { kv.value = v; updated = true; break; }
+                }
+                if (!updated) meta.push_back({ k, v, L"" });
+            }
+        } else if (parts[0] == "MDEF" && parts.size() >= 5) {
+            auto it = entityIndex.find(parts[1]);
+            if (it != entityIndex.end()) {
+                auto& extras = out.entities[it->second].extraMetrics;
+                std::wstring mKey = Utf8ToWide(parts[2]);
+                bool exists = false;
+                for (const auto& em : extras) {
+                    if (em.key == mKey) { exists = true; break; }
+                }
+                if (!exists) {
+                    LogEntitySeries::LogMetricSeries ms{};
+                    ms.key   = mKey;
+                    ms.label = Utf8ToWide(parts[3]);
+                    ms.unit  = static_cast<MetricUnit>(std::atoi(parts[4].c_str()));
+                    extras.push_back(std::move(ms));
+                }
+            }
+        } else if (parts[0] == "MV" && parts.size() >= 3 && curEpoch > 0) {
+            auto it = entityIndex.find(parts[1]);
+            if (it != entityIndex.end()) {
+                auto& extras = out.entities[it->second].extraMetrics;
+                const std::string& kvList = parts[2];
+                size_t pos = 0;
+                while (pos < kvList.size()) {
+                    size_t semi = kvList.find(';', pos);
+                    if (semi == std::string::npos) semi = kvList.size();
+                    std::string pair = kvList.substr(pos, semi - pos);
+                    pos = semi + 1;
+                    size_t eq = pair.find('=');
+                    if (eq == std::string::npos || eq == 0) continue;
+                    std::wstring mk = Utf8ToWide(pair.substr(0, eq));
+                    double val = std::atof(pair.substr(eq + 1).c_str());
+                    for (auto& em : extras) {
+                        if (em.key == mk) {
+                            em.epochs.push_back(curEpoch);
+                            em.values.push_back(val);
+                            em.peakVal = std::max(em.peakVal, val);
+                            em.avgVal += val;
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if (parts[0] == "T" && parts.size() >= 2) {
             flushOverview();
             try { curEpoch = std::stoll(parts[1]); } catch (...) { continue; }
             if (out.startEpochSec == 0) out.startEpochSec = curEpoch;
@@ -488,6 +673,11 @@ bool TelemetryRecorder::LoadLogFile(const std::wstring& filePath, LoadedLogSessi
             double cnt = static_cast<double>(ent.points.size());
             ent.avgUtilPct /= cnt;
             ent.avgPowerW  /= cnt;
+        }
+        for (auto& em : ent.extraMetrics) {
+            if (!em.values.empty()) {
+                em.avgVal /= static_cast<double>(em.values.size());
+            }
         }
     }
 

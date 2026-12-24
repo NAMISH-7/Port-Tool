@@ -49,6 +49,21 @@ struct LogEntitySeries {
     bool     hasAnyPower   = false;
     bool     hasAnyTemp    = false;
 
+    // Recorded hardware/driver static metadata (Driver Version, Driver Date, Serial, Firmware, SMBIOS, etc.)
+    std::vector<KeyValueStat> metadata;
+
+    // Recorded per-metric full-period series (3D Engine, Copy, Clock, IOPS, Context Switches/s, etc.)
+    struct LogMetricSeries {
+        std::wstring         key;
+        std::wstring         label;
+        MetricUnit           unit = MetricUnit::None;
+        std::vector<int64_t> epochs;
+        std::vector<double>  values;
+        double               peakVal = 0.0;
+        double               avgVal  = 0.0;
+    };
+    std::vector<LogMetricSeries> extraMetrics;
+
     std::vector<LogSeriesPoint> points;
 };
 
@@ -65,6 +80,9 @@ struct LoadedLogSession {
     bool         hasPeakPower  = false;
     double       totalPortToB  = 0.0;
     double       totalPortFroB = 0.0;
+
+    // Recorded OS / Windows Build / Last Update / BIOS / Machine Model info
+    std::vector<KeyValueStat> systemInfo;
 
     // Overview timeline (aggregate across all active ports + CPU/System)
     std::vector<LogSeriesPoint> overviewPoints;
@@ -125,6 +143,10 @@ private:
     int64_t      sessionStartSec_= 0;
     uint64_t     lastWriteTickMs_= 0;
     uint64_t     lastFlushTickMs_= 0;
+
+    // Track emitted META and MDEF entries per session file so static details are written once (or on change)
+    std::vector<std::string> emittedMetaKeys_;
+    std::vector<std::string> emittedMdefKeys_;
 };
 
 } // namespace porttool

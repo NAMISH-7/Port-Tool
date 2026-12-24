@@ -106,6 +106,7 @@ private:
         kActHistBrowseFile,
         kActHistLoadFile,
         kActHistSelectEntity,
+        kActHistSelectMetric,
         // On-demand click-to-graph stat actions
         kActToggleStatGraph,
         kActCloseStatGraph
@@ -119,6 +120,7 @@ private:
     void DrawBurgerMenuOverlay(float width, float height);
     void DrawHistoryPage(float width, float height);
     void DrawHistoryTimelineChart(const D2D1_RECT_F& card, const std::vector<LogSeriesPoint>& pts, bool isDataMode);
+    void DrawHistoryMetricChart(const D2D1_RECT_F& card, const LogEntitySeries::LogMetricSeries& ms);
     void DrawHistoryFlowBars(const D2D1_RECT_F& card);
     void DrawSettingsPage(float width, float height);
     void RefreshHistoryFileList();
@@ -207,6 +209,7 @@ private:
     LoadedLogSession          histSession_{};
     bool                      histLoaded_ = false;
     int                       histSelectedEntity_ = -1; // -1 = Overview, >= 0 = index into histSession_.entities
+    std::wstring              histSelectedMetricKey_;   // Non-empty => plot this extra metric in History right chart!
     float                     histFileScrollY_    = 0.0f;
     float                     histFileMaxScrollY_ = 0.0f;
 
