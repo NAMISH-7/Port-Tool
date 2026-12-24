@@ -40,8 +40,14 @@ private:
     void PollDisks(std::vector<SysCompInfo>& out, uint64_t nowMs);
     void PollMemory(std::vector<SysCompInfo>& out, uint64_t nowMs);
 
-    // Static CPU info cached once (read-only)
+    // Static CPU & Memory info cached once (read-only)
     std::wstring cpuName_        = L"Processor";
+    std::wstring cpuVendor_      = L"N/A";
+    std::wstring cpuIdentifier_  = L"N/A";
+    std::wstring cpuArch_        = L"x64";
+    std::wstring cpuDriverVer_   = L"N/A";
+    std::wstring cpuDriverDate_  = L"N/A";
+    std::wstring cpuDriverProv_  = L"N/A";
     uint32_t     cpuBaseMhz_     = 0;
     uint32_t     cpuPhysCores_   = 0;
     uint32_t     cpuLogProcs_    = 0;
@@ -51,6 +57,24 @@ private:
     uint64_t     cpuL3Bytes_     = 0;
     bool         cpuVirtEnabled_ = false;
     uint64_t     physInstalledKb_= 0;
+
+    // SMBIOS Type 17 Memory hardware metadata
+    std::wstring ramType_        = L"N/A";
+    std::wstring ramSpeed_       = L"N/A";
+    std::wstring ramFormFactor_  = L"N/A";
+    std::wstring ramSlotsUsed_   = L"N/A";
+    std::wstring ramManufacturer_= L"N/A";
+
+    struct PnpDriverInfo {
+        std::wstring matchHint;     // lowercase VEN_xxxx&DEV_xxxx or model
+        std::wstring driverVersion;
+        std::wstring driverDate;
+        std::wstring driverProvider;
+        std::wstring locationInfo;
+        std::wstring instanceId;
+    };
+    std::vector<PnpDriverInfo> gpuDrivers_;
+    std::vector<PnpDriverInfo> diskDrivers_;
 
     // CPU GetSystemTimes delta fallback
     uint64_t prevIdle_   = 0;
@@ -63,6 +87,13 @@ private:
     void* pdhCpuUtil_   = nullptr;
     void* pdhCpuPerf_   = nullptr;
     void* pdhCpuPriv_   = nullptr;
+    void* pdhCpuUser_   = nullptr;
+    void* pdhCpuIntr_   = nullptr;
+    void* pdhCpuDpc_    = nullptr;
+    void* pdhSysCtxSw_  = nullptr;
+    void* pdhSysCalls_  = nullptr;
+    void* pdhMemFaults_ = nullptr;
+    void* pdhMemHardF_  = nullptr;
     void* pdhRaplPkg_   = nullptr;
     void* pdhThermals_  = nullptr;
     void* pdhGpuEngine_ = nullptr;

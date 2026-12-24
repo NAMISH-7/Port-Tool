@@ -38,6 +38,45 @@ struct PortSample {
     PowerDirection powerDir   = PowerDirection::None;
 };
 
+enum class MetricUnit : uint8_t {
+    None = 0,
+    Percent,
+    BytesPerSec,
+    BytesSize,
+    Watts,
+    TempC,
+    GHz,
+    MHz,
+    Milliseconds,
+    CountPerSec,
+    Count,
+    Volts
+};
+
+struct MetricTrack {
+    std::wstring        key;
+    std::wstring        label;
+    MetricUnit          unit = MetricUnit::None;
+    std::vector<double> values;
+    std::vector<bool>   valid;
+
+    void Push(double val, bool isValid) {
+        values.push_back(val);
+        valid.push_back(isValid);
+        if (values.size() > kMaxHistorySamples) {
+            size_t drop = values.size() - kMaxHistorySamples;
+            values.erase(values.begin(), values.begin() + drop);
+            valid.erase(valid.begin(), valid.begin() + drop);
+        }
+    }
+};
+
+struct KeyValueStat {
+    std::wstring label;
+    std::wstring value;
+    std::wstring metricKey; // Non-empty => clickable stat that opens an on-demand live graph!
+};
+
 struct PortInfo {
     std::wstring id;               // Stable unique identifier across polls
     std::wstring name;             // Display name
@@ -49,6 +88,9 @@ struct PortInfo {
     std::wstring statusText;       // "Active", "Unused", "Charging", etc.
     std::wstring powerNote;
     std::wstring dataNote;
+
+    std::vector<KeyValueStat> details;
+    std::vector<MetricTrack>  metricTracks;
 
     PortSample current{};
     std::vector<PortSample> history;
@@ -63,11 +105,6 @@ enum class SysCompType : uint8_t {
     GPU,
     Disk,
     Memory
-};
-
-struct KeyValueStat {
-    std::wstring label;
-    std::wstring value;
 };
 
 struct SysCompSample {
@@ -117,8 +154,11 @@ struct SysCompInfo {
     std::wstring powerNote;
     std::wstring tempNote;
 
-    // Detailed Task-Manager-style key/value specs
+    // Detailed Task-Manager-style key/value specs (with optional metricKey for click-to-graph)
     std::vector<KeyValueStat> details;
+
+    // On-demand live metric tracks (every numeric stat has its own 60s rolling history!)
+    std::vector<MetricTrack> metricTracks;
 
     SysCompSample current{};
     std::vector<SysCompSample> history;
@@ -238,6 +278,43 @@ inline std::wstring FormatPercent(double pct, bool available) {
     wchar_t buf[32];
     swprintf_s(buf, L"%.1f%%", pct);
     return buf;
+}
+
+inline std::wstring FormatMetricValue(double val, MetricUnit unit, bool available,
+                                      bool useBits = false, bool useFahrenheit = false) {
+    if (!available) return L"N/A";
+    wchar_t buf[64];
+    switch (unit) {
+        case MetricUnit::Percent:      return FormatPercent(val, true);
+        case MetricUnit::BytesPerSec:  return FormatBytesPerSec(val, true, useBits);
+        case MetricUnit::BytesSize:    return FormatBytesSize(val, true);
+        case MetricUnit::Watts:        return FormatPowerPlain(val, true);
+        case MetricUnit::TempC:        return FormatTempC(val, true, useFahrenheit);
+        case MetricUnit::GHz:
+            swprintf_s(buf, L"%.2f GHz", val);
+            return buf;
+        case MetricUnit::MHz:
+            swprintf_s(buf, L"%.0f MHz", val);
+            return buf;
+        case MetricUnit::Milliseconds:
+            swprintf_s(buf, L"%.2f ms", val);
+            return buf;
+        case MetricUnit::CountPerSec:
+            if (val >= 1e6)      swprintf_s(buf, L"%.2fM /s", val / 1e6);
+            else if (val >= 1e3) swprintf_s(buf, L"%.1fK /s", val / 1e3);
+            else                 swprintf_s(buf, L"%.0f /s", val);
+            return buf;
+        case MetricUnit::Count:
+            swprintf_s(buf, L"%.0f", val);
+            return buf;
+        case MetricUnit::Volts:
+            swprintf_s(buf, L"%.2f V", val);
+            return buf;
+        case MetricUnit::None:
+        default:
+            swprintf_s(buf, L"%.2f", val);
+            return buf;
+    }
 }
 
 } // namespace porttool

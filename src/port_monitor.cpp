@@ -278,11 +278,28 @@ void PortMonitor::PollOnce() {
             existing.statusText      = p.statusText;
             existing.powerNote       = p.powerNote;
             existing.dataNote        = p.dataNote;
+            existing.details         = std::move(p.details);
             existing.current         = p.current;
             existing.history.push_back(p.current);
             if (existing.history.size() > kMaxHistorySamples) {
                 existing.history.erase(existing.history.begin(),
                                        existing.history.begin() + (existing.history.size() - kMaxHistorySamples));
+            }
+            for (const auto& mt : p.metricTracks) {
+                if (mt.values.empty()) continue;
+                bool found = false;
+                for (auto& exMt : existing.metricTracks) {
+                    if (exMt.key == mt.key) {
+                        exMt.label = mt.label;
+                        exMt.unit  = mt.unit;
+                        exMt.Push(mt.values.back(), mt.valid.back());
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    existing.metricTracks.push_back(mt);
+                }
             }
         }
     }
@@ -479,6 +496,45 @@ void PortMonitor::PollPowerPorts(std::vector<PortInfo>& out, uint64_t nowSec) {
                             p.current.powerDir = PowerDirection::None;
                             p.powerNote = L"Wattage sensor not reported";
                         }
+                    }
+
+                    if (hasInfo) {
+                        double healthPct = (bi.DesignedCapacity > 0)
+                            ? std::clamp(static_cast<double>(bi.FullChargedCapacity) * 100.0 / static_cast<double>(bi.DesignedCapacity), 0.0, 100.0)
+                            : 0.0;
+                        char chem[5]{};
+                        memcpy(chem, bi.Chemistry, 4);
+                        std::wstring chemW = AnsiToWide(chem, 4);
+
+                        if (pct >= 0) {
+                            MetricTrack tPct{};
+                            tPct.key = L"pwr.pct"; tPct.label = L"Battery Charge %"; tPct.unit = MetricUnit::Percent;
+                            tPct.Push(static_cast<double>(pct), true);
+                            p.metricTracks.push_back(std::move(tPct));
+                        }
+                        if (volts > 0.0) {
+                            MetricTrack tV{};
+                            tV.key = L"pwr.volts"; tV.label = L"Battery Voltage"; tV.unit = MetricUnit::Volts;
+                            tV.Push(volts, true);
+                            p.metricTracks.push_back(std::move(tV));
+                        }
+
+                        wchar_t vBuf[32], dCap[32], fCap[32], rCap[32];
+                        swprintf_s(vBuf, L"%.2f V", volts);
+                        swprintf_s(dCap, L"%lu mWh", bi.DesignedCapacity);
+                        swprintf_s(fCap, L"%lu mWh", bi.FullChargedCapacity);
+                        swprintf_s(rCap, L"%lu mWh", bs.Capacity);
+
+                        p.details = {
+                            { L"Battery Charge",    pct >= 0 ? (std::to_wstring(pct) + L"%") : L"N/A", pct >= 0 ? L"pwr.pct" : L"" },
+                            { L"Voltage",           volts > 0.0 ? vBuf : L"N/A",                       volts > 0.0 ? L"pwr.volts" : L"" },
+                            { L"Remaining Energy",  bs.Capacity != BATTERY_UNKNOWN_CAPACITY ? rCap : L"N/A", L"" },
+                            { L"Full Charge Cap",   bi.FullChargedCapacity > 0 ? fCap : L"N/A",        L"" },
+                            { L"Design Capacity",   bi.DesignedCapacity > 0 ? dCap : L"N/A",           L"" },
+                            { L"Battery Health",    bi.DesignedCapacity > 0 ? FormatPercent(healthPct, true) : L"N/A", L"" },
+                            { L"Cycle Count",       bi.CycleCount > 0 ? std::to_wstring(bi.CycleCount) : L"N/A", L"" },
+                            { L"Chemistry",         chemW.empty() ? L"N/A" : chemW,                    L"" }
+                        };
                     }
 
                     out.push_back(std::move(p));

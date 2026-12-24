@@ -598,18 +598,33 @@ void AppUI::OnLButtonDown(float dipX, float dipY) {
                 case kActBackToMain:
                     inDetailView_ = false;
                     selectedPortId_.clear();
+                    activeStatGraphKey_.clear();
+                    detailScrollY_ = 0.0f;
                     break;
                 case kActOpenPort:
                     selectedPortId_ = it->payload;
                     inDetailView_ = true;
+                    activeStatGraphKey_.clear();
+                    detailScrollY_ = 0.0f;
                     break;
                 case kActBackToSysMain:
                     inSysDetailView_ = false;
                     selectedSysId_.clear();
+                    activeStatGraphKey_.clear();
+                    detailScrollY_ = 0.0f;
                     break;
                 case kActOpenSysComp:
                     selectedSysId_ = it->payload;
                     inSysDetailView_ = true;
+                    activeStatGraphKey_.clear();
+                    detailScrollY_ = 0.0f;
+                    break;
+                case kActToggleStatGraph:
+                    if (activeStatGraphKey_ == it->payload) activeStatGraphKey_.clear();
+                    else                                    activeStatGraphKey_ = it->payload;
+                    break;
+                case kActCloseStatGraph:
+                    activeStatGraphKey_.clear();
                     break;
                 default:
                     break;
@@ -627,9 +642,17 @@ void AppUI::OnMouseWheel(int delta) {
         scrollY_ -= (static_cast<float>(delta) / 120.0f) * 48.0f;
         scrollY_ = std::clamp(scrollY_, 0.0f, maxScrollY_);
         InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (activeTab_ == kTabPorts && inDetailView_) {
+        detailScrollY_ -= (static_cast<float>(delta) / 120.0f) * 48.0f;
+        detailScrollY_ = std::clamp(detailScrollY_, 0.0f, detailMaxScrollY_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
     } else if (activeTab_ == kTabSystem && !inSysDetailView_) {
         sysScrollY_ -= (static_cast<float>(delta) / 120.0f) * 48.0f;
         sysScrollY_ = std::clamp(sysScrollY_, 0.0f, sysMaxScrollY_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (activeTab_ == kTabSystem && inSysDetailView_) {
+        detailScrollY_ -= (static_cast<float>(delta) / 120.0f) * 48.0f;
+        detailScrollY_ = std::clamp(detailScrollY_, 0.0f, detailMaxScrollY_);
         InvalidateRect(hwnd_, nullptr, FALSE);
     } else if (activeTab_ == kTabHistory) {
         histFileScrollY_ -= (static_cast<float>(delta) / 120.0f) * 48.0f;
@@ -1640,9 +1663,34 @@ void AppUI::DrawDetailPage(float width, float height) {
         return;
     }
 
-    y += 46.0f;
+    float viewTop = 112.0f;
+    float viewH   = std::max(120.0f, height - viewTop);
 
+    // Compute total content height for smooth scrolling
     float hdrH = 88.0f;
+    int cols = (width >= 1020.0f) ? 4 : 3;
+    float specRowH = 30.0f;
+    float specBoxH = port->details.empty() ? 0.0f : (34.0f + static_cast<float>(std::max(1, static_cast<int>((port->details.size() + cols - 1) / cols))) * specRowH + 10.0f);
+
+    const MetricTrack* activeTrack = nullptr;
+    if (!activeStatGraphKey_.empty()) {
+        for (const auto& mt : port->metricTracks) {
+            if (mt.key == activeStatGraphKey_) { activeTrack = &mt; break; }
+        }
+    }
+    float customGraphH = activeTrack ? 220.0f : 0.0f;
+    float essGraphH    = std::max(210.0f, (viewH - hdrH - specBoxH - 48.0f) * 0.5f);
+    float totalH       = hdrH + 14.0f + (specBoxH > 0 ? specBoxH + 12.0f : 0.0f) +
+                         (customGraphH > 0 ? customGraphH + 14.0f : 0.0f) +
+                         essGraphH * 2.0f + 16.0f + 20.0f;
+
+    detailMaxScrollY_ = std::max(0.0f, totalH - viewH);
+    detailScrollY_    = std::clamp(detailScrollY_, 0.0f, detailMaxScrollY_);
+
+    rt_->PushAxisAlignedClip(D2D1::RectF(0, viewTop, width, height), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    y = viewTop + 4.0f - detailScrollY_;
+
     D2D1_RECT_F hdrCard = D2D1::RectF(kPad, y, width - kPad, y + hdrH);
     DrawRoundedRect(hdrCard, 10.0f, theme_.bgSurface, theme_.border, 1.0f);
 
@@ -1680,19 +1728,60 @@ void AppUI::DrawDetailPage(float width, float height) {
                  D2D1::RectF(rx + 220, hdrCard.top + 34, rx + 324, hdrCard.top + 62), fmtBold_,
                  pwrCol, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-    y += hdrH + 16.0f;
+    y += hdrH + 14.0f;
 
-    float availH = std::max(260.0f, height - y - 16.0f);
-    float gap    = 16.0f;
-    float graphH = (availH - gap) * 0.5f;
+    // Optional Port Hardware Details Grid (clickable stats open on-demand graphs!)
+    if (!port->details.empty()) {
+        D2D1_RECT_F specBox = D2D1::RectF(kPad, y, width - kPad, y + specBoxH);
+        DrawRoundedRect(specBox, 10.0f, theme_.bgSurface, theme_.border, 1.0f);
+        DrawTextLine(L"Port Hardware Details (click any highlighted stat to open its live graph)",
+                     D2D1::RectF(specBox.left + 14, specBox.top + 6, specBox.right - 14, specBox.top + 28),
+                     fmtSmall_, theme_.textMuted);
 
-    if (port->category == PortCategory::Audio) {
-        DrawAudioWaveformGraph(D2D1::RectF(kPad, y, width - kPad, y + graphH), *port);
-        DrawDataGraph(D2D1::RectF(kPad, y + graphH + gap, width - kPad, y + graphH * 2.0f + gap), *port);
-    } else {
-        DrawDataGraph(D2D1::RectF(kPad, y, width - kPad, y + graphH), *port);
-        DrawPowerGraph(D2D1::RectF(kPad, y + graphH + gap, width - kPad, y + graphH * 2.0f + gap), *port);
+        float cellW = (specBox.right - specBox.left - 24.0f) / static_cast<float>(cols);
+        for (size_t i = 0; i < port->details.size(); ++i) {
+            const auto& st = port->details[i];
+            int r = static_cast<int>(i) / cols;
+            int c = static_cast<int>(i) % cols;
+            float cx = specBox.left + 12.0f + static_cast<float>(c) * cellW;
+            float cy = specBox.top + 30.0f + static_cast<float>(r) * specRowH;
+            D2D1_RECT_F cellR = D2D1::RectF(cx, cy + 2.0f, cx + cellW - 8.0f, cy + specRowH - 2.0f);
+            bool clickable = !st.metricKey.empty();
+            bool selected  = clickable && (activeStatGraphKey_ == st.metricKey);
+            bool hover     = clickable && !menuOpen_ && mouseInside_ && PtInRectF(cellR, mouseX_, mouseY_) && mouseY_ >= viewTop;
+
+            if (clickable) {
+                DrawRoundedRect(cellR, 6.0f,
+                                selected ? theme_.bgSurfaceHover : (hover ? theme_.bgSurfaceHover : theme_.bgPillIdle),
+                                selected ? theme_.bgPillActive : theme_.border, selected ? 1.5f : 1.0f);
+                if (cellR.bottom > viewTop && cellR.top < height) {
+                    hitButtons_.push_back({cellR, kActToggleStatGraph, st.metricKey});
+                }
+            }
+            DrawTextLine(st.label + L":", D2D1::RectF(cellR.left + 6, cellR.top, cellR.left + (cellW - 14) * 0.50f, cellR.bottom),
+                         fmtSmall_, clickable ? (selected ? theme_.textAccent : theme_.textSecondary) : theme_.textMuted);
+            DrawTextLine(st.value, D2D1::RectF(cellR.left + (cellW - 14) * 0.50f, cellR.top, cellR.right - 6, cellR.bottom),
+                         fmtMono_, clickable ? theme_.textAccent : theme_.textPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
+        y += specBoxH + 12.0f;
     }
+
+    // On-Demand Clicked Stat Graph (only shown when user clicks a stat!)
+    if (activeTrack) {
+        DrawMetricTrackGraph(D2D1::RectF(kPad, y, width - kPad, y + customGraphH), *activeTrack);
+        y += customGraphH + 14.0f;
+    }
+
+    // Essential Always-Open Graphs
+    if (port->category == PortCategory::Audio) {
+        DrawAudioWaveformGraph(D2D1::RectF(kPad, y, width - kPad, y + essGraphH), *port);
+        DrawDataGraph(D2D1::RectF(kPad, y + essGraphH + 16.0f, width - kPad, y + essGraphH * 2.0f + 16.0f), *port);
+    } else {
+        DrawDataGraph(D2D1::RectF(kPad, y, width - kPad, y + essGraphH), *port);
+        DrawPowerGraph(D2D1::RectF(kPad, y + essGraphH + 16.0f, width - kPad, y + essGraphH * 2.0f + 16.0f), *port);
+    }
+
+    rt_->PopAxisAlignedClip();
 }
 
 void AppUI::DrawAudioWaveformGraph(const D2D1_RECT_F& card, const PortInfo& port) {
@@ -2294,10 +2383,36 @@ void AppUI::DrawSystemDetailPage(float width, float height) {
         return;
     }
 
-    y += 44.0f;
+    float viewTop = 112.0f;
+    float viewH   = std::max(120.0f, height - viewTop);
+
+    // Find currently clicked on-demand stat track (if any)
+    const MetricTrack* activeTrack = nullptr;
+    if (!activeStatGraphKey_.empty()) {
+        for (const auto& mt : comp->metricTracks) {
+            if (mt.key == activeStatGraphKey_) { activeTrack = &mt; break; }
+        }
+    }
+
+    float hdrH = 68.0f;
+    int cols   = (width >= 1080.0f) ? 4 : 3;
+    int rows   = std::max(1, static_cast<int>((comp->details.size() + cols - 1) / cols));
+    float specRowH = 30.0f;
+    float specBoxH = 34.0f + static_cast<float>(rows) * specRowH + 8.0f;
+    float customGraphH = activeTrack ? 220.0f : 0.0f;
+    float essHalfH = 215.0f;
+    float gap = 12.0f;
+    float totalH = hdrH + gap + specBoxH + gap + (customGraphH > 0 ? customGraphH + gap : 0.0f) +
+                   essHalfH * 2.0f + gap + 24.0f;
+
+    detailMaxScrollY_ = std::max(0.0f, totalH - viewH);
+    detailScrollY_    = std::clamp(detailScrollY_, 0.0f, detailMaxScrollY_);
+
+    rt_->PushAxisAlignedClip(D2D1::RectF(0, viewTop, width, height), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    y = viewTop + 4.0f - detailScrollY_;
 
     // 1. Header + Live Readouts Card
-    float hdrH = 68.0f;
     D2D1_RECT_F hdrCard = D2D1::RectF(kPad, y, width - kPad, y + hdrH);
     DrawRoundedRect(hdrCard, 10.0f, theme_.bgSurface, theme_.border, 1.0f);
 
@@ -2324,60 +2439,227 @@ void AppUI::DrawSystemDetailPage(float width, float height) {
     swprintf_s(rateStr, L"%.1fs", static_cast<double>(sampleIntervalMs_) / 1000.0);
     DrawTextLine(rateStr,  D2D1::RectF(rx + 285, hdrCard.top + 28, rx + 364, hdrCard.top + 54), fmtBold_, theme_.statusActive, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-    y += hdrH + 12.0f;
+    y += hdrH + gap;
 
-    // 2. Task-Manager-style Detailed Specs Grid
-    int cols = (width >= 1020.0f) ? 4 : 3;
-    int rows = std::max(1, static_cast<int>((comp->details.size() + cols - 1) / cols));
-    float specRowH = 26.0f;
-    float specBoxH = 16.0f + static_cast<float>(rows) * specRowH;
+    // 2. Developer Hardware & Driver Specs Grid (Every live numeric stat is clickable!)
     D2D1_RECT_F specBox = D2D1::RectF(kPad, y, width - kPad, y + specBoxH);
     DrawRoundedRect(specBox, 10.0f, theme_.bgSurface, theme_.border, 1.0f);
 
+    DrawTextLine(L"Hardware & Driver Specifications  —  click any highlighted stat to open its live graph",
+                 D2D1::RectF(specBox.left + 14, specBox.top + 6, specBox.right - 14, specBox.top + 28),
+                 fmtSmall_, theme_.textMuted);
+
     float cellW = (specBox.right - specBox.left - 24.0f) / static_cast<float>(cols);
     for (size_t i = 0; i < comp->details.size(); ++i) {
+        const auto& st = comp->details[i];
         int r = static_cast<int>(i) / cols;
         int c = static_cast<int>(i) % cols;
         float cx = specBox.left + 12.0f + static_cast<float>(c) * cellW;
-        float cy = specBox.top + 8.0f + static_cast<float>(r) * specRowH;
-        DrawTextLine(comp->details[i].label + L":", D2D1::RectF(cx, cy, cx + cellW * 0.46f, cy + specRowH),
-                     fmtSmall_, theme_.textMuted);
-        DrawTextLine(comp->details[i].value, D2D1::RectF(cx + cellW * 0.47f, cy, cx + cellW - 8.0f, cy + specRowH),
-                     fmtMono_, theme_.textPrimary);
+        float cy = specBox.top + 30.0f + static_cast<float>(r) * specRowH;
+        D2D1_RECT_F cellR = D2D1::RectF(cx, cy + 2.0f, cx + cellW - 8.0f, cy + specRowH - 2.0f);
+
+        bool clickable = !st.metricKey.empty();
+        bool selected  = clickable && (activeStatGraphKey_ == st.metricKey);
+        bool hover     = clickable && !menuOpen_ && mouseInside_ && PtInRectF(cellR, mouseX_, mouseY_) && mouseY_ >= viewTop;
+
+        if (clickable) {
+            DrawRoundedRect(cellR, 6.0f,
+                            selected ? theme_.bgSurfaceHover : (hover ? theme_.bgSurfaceHover : theme_.bgPillIdle),
+                            selected ? theme_.bgPillActive : theme_.border, selected ? 1.5f : 1.0f);
+            if (cellR.bottom > viewTop && cellR.top < height) {
+                hitButtons_.push_back({cellR, kActToggleStatGraph, st.metricKey});
+            }
+        }
+
+        DrawTextLine(st.label + L":",
+                     D2D1::RectF(cellR.left + 6.0f, cellR.top, cellR.left + (cellW - 14.0f) * 0.48f, cellR.bottom),
+                     fmtSmall_, clickable ? (selected ? theme_.textAccent : theme_.textSecondary) : theme_.textMuted);
+        DrawTextLine(st.value,
+                     D2D1::RectF(cellR.left + (cellW - 14.0f) * 0.48f, cellR.top, cellR.right - 6.0f, cellR.bottom),
+                     fmtMono_, clickable ? theme_.textAccent : theme_.textPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
-    y += specBoxH + 12.0f;
+    y += specBoxH + gap;
 
-    // 3. Live 0.5s Graphs Area (2x2 or 1+2 layout depending on component)
-    float availH = std::max(240.0f, height - y - 14.0f);
-    float gap    = 12.0f;
-    float halfH  = (availH - gap) * 0.5f;
-    float fullW  = width - kPad * 2.0f;
-    float halfW  = (fullW - gap) * 0.5f;
+    // 3. On-Demand Clicked Stat Graph (ONLY rendered when user clicks a stat!)
+    if (activeTrack) {
+        DrawMetricTrackGraph(D2D1::RectF(kPad, y, width - kPad, y + customGraphH), *activeTrack);
+        y += customGraphH + gap;
+    }
 
-    D2D1_RECT_F topFull  = D2D1::RectF(kPad, y, width - kPad, y + halfH);
-    D2D1_RECT_F topLeft  = D2D1::RectF(kPad, y, kPad + halfW, y + halfH);
-    D2D1_RECT_F topRight = D2D1::RectF(kPad + halfW + gap, y, width - kPad, y + halfH);
-    D2D1_RECT_F botLeft  = D2D1::RectF(kPad, y + halfH + gap, kPad + halfW, y + halfH * 2.0f + gap);
-    D2D1_RECT_F botRight = D2D1::RectF(kPad + halfW + gap, y + halfH + gap, width - kPad, y + halfH * 2.0f + gap);
+    // 4. Essential Always-Open Graphs (clean, uncluttered)
+    float fullW = width - kPad * 2.0f;
+    float halfW = (fullW - gap) * 0.5f;
+
+    D2D1_RECT_F topFull  = D2D1::RectF(kPad, y, width - kPad, y + essHalfH);
+    D2D1_RECT_F topLeft  = D2D1::RectF(kPad, y, kPad + halfW, y + essHalfH);
+    D2D1_RECT_F topRight = D2D1::RectF(kPad + halfW + gap, y, width - kPad, y + essHalfH);
+    D2D1_RECT_F botLeft  = D2D1::RectF(kPad, y + essHalfH + gap, kPad + halfW, y + essHalfH * 2.0f + gap);
+    D2D1_RECT_F botRight = D2D1::RectF(kPad + halfW + gap, y + essHalfH + gap, width - kPad, y + essHalfH * 2.0f + gap);
 
     if (comp->type == SysCompType::CPU) {
-        // CPU: Top = Utilization %, Bottom-Left = Power (W), Bottom-Right = Temperature (C)
         DrawSysUtilGraph(topFull, *comp);
         DrawSysPowerGraph(botLeft, *comp);
         DrawSysTempGraph(botRight, *comp);
-    } else if (comp->type == SysCompType::Disk) {
-        // Disk: Top-Left = Active %, Top-Right = Read/Write Speed, Bottom-Left = Power, Bottom-Right = Temp
-        DrawSysUtilGraph(topLeft, *comp);
-        DrawSysDataGraph(topRight, *comp);
-        DrawSysPowerGraph(botLeft, *comp);
-        DrawSysTempGraph(botRight, *comp);
     } else {
-        // GPU & Memory: Top-Left = Utilization %, Top-Right = Memory/VRAM Usage, Bottom-Left = Power, Bottom-Right = Temp
         DrawSysUtilGraph(topLeft, *comp);
         DrawSysDataGraph(topRight, *comp);
         DrawSysPowerGraph(botLeft, *comp);
         DrawSysTempGraph(botRight, *comp);
+    }
+
+    rt_->PopAxisAlignedClip();
+}
+
+void AppUI::DrawMetricTrackGraph(const D2D1_RECT_F& card, const MetricTrack& track) {
+    DrawRoundedRect(card, 10.0f, theme_.bgSurface, theme_.bgPillActive, 1.5f);
+
+    std::wstring latestStr = (!track.values.empty())
+        ? FormatMetricValue(track.values.back(), track.unit, track.valid.back(), useBitsPerSec_, useFahrenheit_)
+        : L"N/A";
+
+    DrawTextLine(track.label + L" vs Time   [" + latestStr + L"]",
+                 D2D1::RectF(card.left + 14, card.top + 8, card.right - 96, card.top + 32),
+                 fmtHeading_, theme_.textAccent);
+
+    // Close [X] button for the on-demand graph
+    D2D1_RECT_F closeBtn = D2D1::RectF(card.right - 84.0f, card.top + 8.0f, card.right - 12.0f, card.top + 30.0f);
+    bool hovClose = !menuOpen_ && mouseInside_ && PtInRectF(closeBtn, mouseX_, mouseY_);
+    DrawRoundedRect(closeBtn, 6.0f, hovClose ? theme_.bgSurfaceHover : theme_.bgPillIdle, theme_.border, 1.0f);
+    DrawTextLine(L"Close [X]", closeBtn, fmtSmall_, theme_.textPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    hitButtons_.push_back({closeBtn, kActCloseStatGraph, L""});
+
+    D2D1_RECT_F plot = D2D1::RectF(card.left + 76.0f, card.top + 38.0f, card.right - 16.0f, card.bottom - 24.0f);
+    DrawRoundedRect(plot, 6.0f, theme_.bgChart, theme_.gridLine, 1.0f);
+
+    bool anyValid = false;
+    double maxVal = 0.0;
+    for (size_t i = 0; i < track.values.size(); ++i) {
+        if (track.valid[i]) {
+            anyValid = true;
+            maxVal = std::max(maxVal, track.values[i]);
+        }
+    }
+    if (!anyValid) {
+        DrawTextLine(L"N/A — Sensor / Counter Not Available on This Hardware",
+                     plot, fmtBody_, theme_.textMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        return;
+    }
+
+    double yMax = 100.0;
+    if (track.unit == MetricUnit::Percent)          yMax = 100.0;
+    else if (track.unit == MetricUnit::TempC)       yMax = NiceUpperBound(std::max(maxVal + 15.0, 60.0), 60.0);
+    else if (track.unit == MetricUnit::BytesPerSec) yMax = NiceUpperBound(maxVal * 1.15, 1024.0);
+    else if (track.unit == MetricUnit::BytesSize)   yMax = NiceUpperBound(maxVal * 1.15, 1024.0 * 1024.0 * 64.0);
+    else if (track.unit == MetricUnit::GHz)         yMax = NiceUpperBound(std::max(maxVal * 1.15, 4.0), 4.0);
+    else if (track.unit == MetricUnit::Volts)       yMax = NiceUpperBound(std::max(maxVal * 1.15, 5.0), 5.0);
+    else                                            yMax = NiceUpperBound(maxVal * 1.25, 10.0);
+
+    float plotW = plot.right - plot.left;
+    float plotH = plot.bottom - plot.top;
+
+    for (int i = 0; i <= 4; ++i) {
+        float frac = static_cast<float>(i) / 4.0f;
+        float gy = plot.bottom - frac * plotH;
+        if (i > 0 && i < 4) {
+            brush_->SetColor(theme_.gridLine);
+            rt_->DrawLine(D2D1::Point2F(plot.left, gy), D2D1::Point2F(plot.right, gy), brush_, 1.0f);
+        }
+        DrawTextLine(FormatMetricValue(yMax * frac, track.unit, true, useBitsPerSec_, useFahrenheit_),
+                     D2D1::RectF(card.left + 4.0f, gy - 8.0f, plot.left - 6.0f, gy + 8.0f),
+                     fmtSmall_, theme_.textMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+
+    const wchar_t* xLabels[] = { L"-60s", L"-45s", L"-30s", L"-15s", L"Now" };
+    for (int i = 0; i < 5; ++i) {
+        float frac = static_cast<float>(i) / 4.0f;
+        float gx = plot.left + frac * plotW;
+        DWRITE_TEXT_ALIGNMENT al = (i == 0) ? DWRITE_TEXT_ALIGNMENT_LEADING :
+                                   (i == 4) ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_CENTER;
+        DrawTextLine(xLabels[i], D2D1::RectF(gx - 24.0f, plot.bottom + 2.0f, gx + 24.0f, card.bottom - 2.0f),
+                     fmtSmall_, theme_.textMuted, al);
+    }
+
+    size_t n = track.values.size();
+    auto xForIndex = [&](size_t idx) -> float {
+        size_t offset = kMaxHistorySamples - n + idx;
+        return plot.left + (static_cast<float>(offset) / static_cast<float>(kMaxHistorySamples - 1)) * plotW;
+    };
+    auto yForVal = [&](double v) -> float {
+        return plot.bottom - static_cast<float>(std::clamp(v / yMax, 0.0, 1.0)) * plotH;
+    };
+
+    D2D1_COLOR_F strokeCol = theme_.seriesTo;
+    D2D1_COLOR_F fillCol   = theme_.seriesToFill;
+    if (track.unit == MetricUnit::TempC)      { strokeCol = theme_.seriesTemp;     fillCol = theme_.seriesTempFill; }
+    else if (track.unit == MetricUnit::Watts) { strokeCol = theme_.seriesPowerDel; fillCol = theme_.seriesPowerDelFill; }
+    else if (track.unit == MetricUnit::BytesSize || track.unit == MetricUnit::CountPerSec) {
+        strokeCol = theme_.seriesFro; fillCol = theme_.seriesFroFill;
+    }
+
+    if (n >= 2) {
+        ID2D1PathGeometry* areaGeo = nullptr;
+        ID2D1PathGeometry* lineGeo = nullptr;
+        if (SUCCEEDED(d2dFactory_->CreatePathGeometry(&areaGeo)) && SUCCEEDED(d2dFactory_->CreatePathGeometry(&lineGeo))) {
+            ID2D1GeometrySink* areaSink = nullptr;
+            ID2D1GeometrySink* lineSink = nullptr;
+            areaGeo->Open(&areaSink); lineGeo->Open(&lineSink);
+            bool inSeg = false;
+            float lastX = 0.0f;
+            for (size_t i = 0; i < n; ++i) {
+                float px = xForIndex(i), py = yForVal(track.values[i]);
+                if (track.valid[i]) {
+                    if (!inSeg) {
+                        areaSink->BeginFigure(D2D1::Point2F(px, plot.bottom), D2D1_FIGURE_BEGIN_FILLED);
+                        areaSink->AddLine(D2D1::Point2F(px, py));
+                        lineSink->BeginFigure(D2D1::Point2F(px, py), D2D1_FIGURE_BEGIN_HOLLOW);
+                        inSeg = true;
+                    } else {
+                        areaSink->AddLine(D2D1::Point2F(px, py));
+                        lineSink->AddLine(D2D1::Point2F(px, py));
+                    }
+                    lastX = px;
+                } else if (inSeg) {
+                    areaSink->AddLine(D2D1::Point2F(lastX, plot.bottom));
+                    areaSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    lineSink->EndFigure(D2D1_FIGURE_END_OPEN);
+                    inSeg = false;
+                }
+            }
+            if (inSeg) {
+                areaSink->AddLine(D2D1::Point2F(lastX, plot.bottom));
+                areaSink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                lineSink->EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            areaSink->Close(); lineSink->Close();
+            SafeRelease(areaSink); SafeRelease(lineSink);
+            brush_->SetColor(fillCol);   rt_->FillGeometry(areaGeo, brush_);
+            brush_->SetColor(strokeCol); rt_->DrawGeometry(lineGeo, brush_, 2.2f);
+        }
+        SafeRelease(areaGeo); SafeRelease(lineGeo);
+    }
+
+    if (!menuOpen_ && mouseInside_ && PtInRectF(plot, mouseX_, mouseY_) && n > 0) {
+        float rel = std::clamp((mouseX_ - plot.left) / plotW, 0.0f, 1.0f);
+        int slot  = static_cast<int>(std::round(rel * static_cast<float>(kMaxHistorySamples - 1)));
+        int startSlot = static_cast<int>(kMaxHistorySamples - n);
+        if (slot >= startSlot && slot < static_cast<int>(kMaxHistorySamples)) {
+            size_t idx = static_cast<size_t>(slot - startSlot);
+            float cx = xForIndex(idx);
+            brush_->SetColor(theme_.borderStrong);
+            rt_->DrawLine(D2D1::Point2F(cx, plot.top), D2D1::Point2F(cx, plot.bottom), brush_, 1.0f);
+            if (track.valid[idx]) {
+                brush_->SetColor(strokeCol);
+                rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, yForVal(track.values[idx])), 4.0f, 4.0f), brush_);
+            }
+            std::wstring valStr = FormatMetricValue(track.values[idx], track.unit, track.valid[idx], useBitsPerSec_, useFahrenheit_);
+            float tw = 160.0f, th = 42.0f;
+            float tx = (cx + tw + 12.0f < plot.right) ? (cx + 8.0f) : (cx - tw - 8.0f);
+            float ty = plot.top + 6.0f;
+            DrawRoundedRect(D2D1::RectF(tx, ty, tx + tw, ty + th), 6.0f, theme_.tooltipBg, theme_.tooltipBorder, 1.0f);
+            DrawTextLine(FormatSecondsAgo(n, idx), D2D1::RectF(tx + 8, ty + 4, tx + tw - 8, ty + 18), fmtSmall_, theme_.textMuted);
+            DrawTextLine(valStr, D2D1::RectF(tx + 8, ty + 18, tx + tw - 8, ty + 36), fmtMono_, strokeCol);
+        }
     }
 }
 

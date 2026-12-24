@@ -105,7 +105,10 @@ private:
         kActHistRefresh,
         kActHistBrowseFile,
         kActHistLoadFile,
-        kActHistSelectEntity
+        kActHistSelectEntity,
+        // On-demand click-to-graph stat actions
+        kActToggleStatGraph,
+        kActCloseStatGraph
     };
 
     bool CreateDeviceResources();
@@ -137,6 +140,7 @@ private:
     void DrawSysDataGraph(const D2D1_RECT_F& cardRect, const SysCompInfo& comp);
     void DrawSysPowerGraph(const D2D1_RECT_F& cardRect, const SysCompInfo& comp);
     void DrawSysTempGraph(const D2D1_RECT_F& cardRect, const SysCompInfo& comp);
+    void DrawMetricTrackGraph(const D2D1_RECT_F& cardRect, const MetricTrack& track);
 
     void DrawRoundedRect(const D2D1_RECT_F& r, float radius, const D2D1_COLOR_F& fill, const D2D1_COLOR_F& stroke, float strokeWidth = 1.0f);
     void DrawTextLine(const std::wstring& text, const D2D1_RECT_F& r, IDWriteTextFormat* fmt, const D2D1_COLOR_F& color,
@@ -177,6 +181,11 @@ private:
     std::wstring selectedSysId_;
     float        sysScrollY_      = 0.0f;
     float        sysMaxScrollY_   = 0.0f;
+
+    // On-demand click-to-graph state & detail page scrolling
+    std::wstring activeStatGraphKey_;
+    float        detailScrollY_    = 0.0f;
+    float        detailMaxScrollY_ = 0.0f;
 
     // App-only Settings (never modifies Windows device properties)
     uint32_t     sampleIntervalMs_   = kSampleIntervalMs;

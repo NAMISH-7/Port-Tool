@@ -8,6 +8,9 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <ntddstor.h>
+#include <setupapi.h>
+#include <devguid.h>
+#include <devpkey.h>
 #include <psapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -83,6 +86,159 @@ std::wstring FormatCacheSize(uint64_t bytes) {
         swprintf_s(buf, L"%llu KB", bytes / 1024ULL);
     }
     return buf;
+}
+
+std::wstring ToLowerStr(const std::wstring& s) {
+    std::wstring r = s;
+    std::transform(r.begin(), r.end(), r.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    return r;
+}
+
+std::wstring ReadDevPropString(HDEVINFO hDev, PSP_DEVINFO_DATA did, const DEVPROPKEY& key) {
+    DEVPROPTYPE type = 0;
+    DWORD reqSize = 0;
+    SetupDiGetDevicePropertyW(hDev, did, &key, &type, nullptr, 0, &reqSize, 0);
+    if (reqSize <= sizeof(wchar_t) || type != DEVPROP_TYPE_STRING) return L"";
+    std::vector<uint8_t> buf(reqSize, 0);
+    if (!SetupDiGetDevicePropertyW(hDev, did, &key, &type, buf.data(), reqSize, nullptr, 0)) return L"";
+    return TrimStr(reinterpret_cast<const wchar_t*>(buf.data()));
+}
+
+std::wstring ReadDevPropDate(HDEVINFO hDev, PSP_DEVINFO_DATA did, const DEVPROPKEY& key) {
+    DEVPROPTYPE type = 0;
+    FILETIME ft{};
+    if (!SetupDiGetDevicePropertyW(hDev, did, &key, &type,
+                                   reinterpret_cast<PBYTE>(&ft), sizeof(ft), nullptr, 0) ||
+        type != DEVPROP_TYPE_FILETIME) {
+        return L"";
+    }
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&ft, &st) || st.wYear < 1990) return L"";
+    wchar_t buf[32];
+    swprintf_s(buf, L"%04u-%02u-%02u", st.wYear, st.wMonth, st.wDay);
+    return buf;
+}
+
+const wchar_t* SmbiosMemTypeToString(uint8_t t) {
+    switch (t) {
+        case 0x12: return L"DDR";
+        case 0x13: return L"DDR2";
+        case 0x18: return L"DDR3";
+        case 0x1A: return L"DDR4";
+        case 0x1B: return L"LPDDR";
+        case 0x1C: return L"LPDDR2";
+        case 0x1D: return L"LPDDR3";
+        case 0x1E: return L"LPDDR4";
+        case 0x22: return L"DDR5";
+        case 0x23: return L"LPDDR5";
+        default:   return L"DRAM";
+    }
+}
+
+const wchar_t* SmbiosFormFactorToString(uint8_t f) {
+    switch (f) {
+        case 0x09: return L"DIMM";
+        case 0x0D: return L"SODIMM";
+        case 0x0B: return L"RIMM";
+        case 0x0C: return L"Row of Chips";
+        default:   return L"System Memory";
+    }
+}
+
+void ParseSmbiosMemoryInfo(std::wstring& outType, std::wstring& outSpeed,
+                           std::wstring& outForm, std::wstring& outSlots, std::wstring& outMfg) {
+    DWORD sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+    if (sz < 16 || sz > 1024 * 1024) return;
+
+    std::vector<uint8_t> raw(sz, 0);
+    if (GetSystemFirmwareTable('RSMB', 0, raw.data(), sz) != sz) return;
+
+    // RawSMBIOSData header is 8 bytes: Used20CallingMethod(1), Major(1), Minor(1), DmiRev(1), Length(4)
+    DWORD tableLen = *reinterpret_cast<const DWORD*>(raw.data() + 4);
+    if (8 + tableLen > sz) tableLen = sz - 8;
+
+    const uint8_t* ptr = raw.data() + 8;
+    const uint8_t* end = ptr + tableLen;
+
+    int totalSlots = 0;
+    int usedSlots  = 0;
+    uint32_t maxSpeed = 0;
+    uint8_t  memType  = 0;
+    uint8_t  formFac  = 0;
+    std::wstring mfg;
+
+    while (ptr + 4 <= end) {
+        uint8_t type = ptr[0];
+        uint8_t len  = ptr[1];
+        if (len < 4 || ptr + len > end) break;
+
+        // Collect trailing null-terminated strings for this SMBIOS structure
+        const uint8_t* strStart = ptr + len;
+        std::vector<std::string> strings;
+        const uint8_t* sp = strStart;
+        while (sp < end) {
+            if (*sp == 0) {
+                if (sp == strStart) { sp += 2; break; } // empty string list ends with \0\0
+                ++sp;
+                break;
+            }
+            const char* s = reinterpret_cast<const char*>(sp);
+            size_t slen = strnlen(s, static_cast<size_t>(end - sp));
+            strings.emplace_back(s, slen);
+            sp += slen + 1;
+            if (sp < end && *sp == 0) { ++sp; break; }
+        }
+
+        if (type == 17 && len >= 0x1B) { // Type 17: Memory Device
+            ++totalSlots;
+            uint16_t sizeField = *reinterpret_cast<const uint16_t*>(ptr + 0x0C);
+            if (sizeField != 0 && sizeField != 0xFFFF) {
+                ++usedSlots;
+                if (formFac == 0) formFac = ptr[0x0E];
+                if (memType == 0) memType = ptr[0x12];
+
+                uint16_t speedMhz = *reinterpret_cast<const uint16_t*>(ptr + 0x15);
+                uint32_t cfgSpeed = (len >= 0x22) ? *reinterpret_cast<const uint16_t*>(ptr + 0x20) : 0;
+                uint32_t effSpeed = (cfgSpeed > 0 && cfgSpeed < 0xFFFF) ? cfgSpeed : speedMhz;
+                if (effSpeed > maxSpeed && effSpeed < 0xFFFF) maxSpeed = effSpeed;
+
+                if (mfg.empty() && len > 0x17) {
+                    uint8_t mfgIdx = ptr[0x17];
+                    if (mfgIdx > 0 && mfgIdx <= strings.size()) {
+                        std::wstring cand = AnsiToWide(strings[mfgIdx - 1].c_str());
+                        if (!cand.empty() && cand != L"Unknown" && cand != L"NO DIMM") mfg = cand;
+                    }
+                }
+            }
+        }
+
+        ptr = sp;
+        if (type == 127) break; // End-of-table
+    }
+
+    if (memType != 0) outType = SmbiosMemTypeToString(memType);
+    if (formFac != 0) outForm = SmbiosFormFactorToString(formFac);
+    if (maxSpeed > 0) outSpeed = std::to_wstring(maxSpeed) + L" MT/s";
+    if (totalSlots > 0) outSlots = std::to_wstring(usedSlots) + L" of " + std::to_wstring(totalSlots);
+    if (!mfg.empty()) outMfg = mfg;
+}
+
+void UpsertTrackSample(std::vector<MetricTrack>& tracks, const wchar_t* key,
+                       const wchar_t* label, MetricUnit unit, double val, bool isValid) {
+    for (auto& t : tracks) {
+        if (t.key == key) {
+            t.label = label;
+            t.unit  = unit;
+            t.Push(val, isValid);
+            return;
+        }
+    }
+    MetricTrack nt{};
+    nt.key   = key;
+    nt.label = label;
+    nt.unit  = unit;
+    nt.Push(val, isValid);
+    tracks.push_back(std::move(nt));
 }
 
 // Minimal WDDM D3DKMT definitions (read-only QueryAdapterInfo from gdi32.dll, same as Task Manager)
@@ -262,16 +418,26 @@ SystemMonitor::~SystemMonitor() {
 }
 
 void SystemMonitor::InitStaticHardwareInfo() {
-    // 1. CPU Name & Base Speed from Registry (strictly KEY_READ)
+    // 1. CPU Name, Vendor, Identifier & Base Speed from Registry (strictly KEY_READ)
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
                       0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        wchar_t nameBuf[256]{};
-        DWORD sz = sizeof(nameBuf);
+        wchar_t buf[256]{};
+        DWORD sz = sizeof(buf);
         if (RegQueryValueExW(hKey, L"ProcessorNameString", nullptr, nullptr,
-                             reinterpret_cast<LPBYTE>(nameBuf), &sz) == ERROR_SUCCESS) {
-            cpuName_ = TrimStr(nameBuf);
+                             reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
+            cpuName_ = TrimStr(buf);
+        }
+        sz = sizeof(buf);
+        if (RegQueryValueExW(hKey, L"VendorIdentifier", nullptr, nullptr,
+                             reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
+            cpuVendor_ = TrimStr(buf);
+        }
+        sz = sizeof(buf);
+        if (RegQueryValueExW(hKey, L"Identifier", nullptr, nullptr,
+                             reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS) {
+            cpuIdentifier_ = TrimStr(buf);
         }
         DWORD mhz = 0;
         DWORD mhzSz = sizeof(mhz);
@@ -317,9 +483,12 @@ void SystemMonitor::InitStaticHardwareInfo() {
     }
 
     SYSTEM_INFO si{};
-    GetSystemInfo(&si);
+    GetNativeSystemInfo(&si);
     cpuLogProcs_ = si.dwNumberOfProcessors;
     if (cpuPhysCores_ == 0) cpuPhysCores_ = cpuLogProcs_;
+    if (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64)      cpuArch_ = L"x64 (AMD64)";
+    else if (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64) cpuArch_ = L"ARM64";
+    else                                                                cpuArch_ = L"x86";
 
     cpuVirtEnabled_ = (IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) != FALSE);
 
@@ -327,6 +496,52 @@ void SystemMonitor::InitStaticHardwareInfo() {
     if (GetPhysicallyInstalledSystemMemory(&installedKb)) {
         physInstalledKb_ = installedKb;
     }
+
+    // 3. SMBIOS Type 17 RAM specs (DDR5/DDR4, MT/s, Form Factor, Slots Used)
+    ParseSmbiosMemoryInfo(ramType_, ramSpeed_, ramFormFactor_, ramSlotsUsed_, ramManufacturer_);
+
+    // 4. Read-only SetupAPI Driver metadata for CPU, GPUs, and Disks
+    static const DEVPROPKEY kPropDeviceDesc     = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 2 };
+    static const DEVPROPKEY kPropFriendlyName   = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+    static const DEVPROPKEY kPropLocationInfo   = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 15 };
+    static const DEVPROPKEY kPropDriverDate     = { { 0xa8b865dd, 0x2e3d, 0x4094, { 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 } }, 2 };
+    static const DEVPROPKEY kPropDriverVersion  = { { 0xa8b865dd, 0x2e3d, 0x4094, { 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 } }, 3 };
+    static const DEVPROPKEY kPropDriverProvider = { { 0xa8b865dd, 0x2e3d, 0x4094, { 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 } }, 9 };
+
+    auto collectDrivers = [&](const GUID& classGuid, std::vector<PnpDriverInfo>& dst) {
+        HDEVINFO hDev = SetupDiGetClassDevsW(&classGuid, nullptr, nullptr, DIGCF_PRESENT);
+        if (hDev == INVALID_HANDLE_VALUE) return;
+        for (DWORD idx = 0; idx < 32; ++idx) {
+            SP_DEVINFO_DATA did{};
+            did.cbSize = sizeof(did);
+            if (!SetupDiEnumDeviceInfo(hDev, idx, &did)) break;
+
+            PnpDriverInfo info{};
+            wchar_t instBuf[256]{};
+            if (SetupDiGetDeviceInstanceIdW(hDev, &did, instBuf, 256, nullptr)) {
+                info.instanceId = instBuf;
+            }
+            std::wstring desc = ReadDevPropString(hDev, &did, kPropDeviceDesc);
+            std::wstring friendly = ReadDevPropString(hDev, &did, kPropFriendlyName);
+            info.matchHint      = ToLowerStr(info.instanceId + L" " + friendly + L" " + desc);
+            info.driverVersion  = ReadDevPropString(hDev, &did, kPropDriverVersion);
+            info.driverDate     = ReadDevPropDate(hDev, &did, kPropDriverDate);
+            info.driverProvider = ReadDevPropString(hDev, &did, kPropDriverProvider);
+            info.locationInfo   = ReadDevPropString(hDev, &did, kPropLocationInfo);
+            dst.push_back(std::move(info));
+        }
+        SetupDiDestroyDeviceInfoList(hDev);
+    };
+
+    std::vector<PnpDriverInfo> cpuDrvs;
+    collectDrivers(GUID_DEVCLASS_PROCESSOR, cpuDrvs);
+    if (!cpuDrvs.empty()) {
+        if (!cpuDrvs[0].driverVersion.empty())  cpuDriverVer_  = cpuDrvs[0].driverVersion;
+        if (!cpuDrvs[0].driverDate.empty())     cpuDriverDate_ = cpuDrvs[0].driverDate;
+        if (!cpuDrvs[0].driverProvider.empty()) cpuDriverProv_ = cpuDrvs[0].driverProvider;
+    }
+    collectDrivers(GUID_DEVCLASS_DISPLAY,   gpuDrivers_);
+    collectDrivers(GUID_DEVCLASS_DISKDRIVE, diskDrivers_);
 }
 
 void SystemMonitor::InitPdhCounters() {
@@ -344,6 +559,13 @@ void SystemMonitor::InitPdhCounters() {
     addCounter(L"\\Processor Information(_Total)\\% Processor Utility",     pdhCpuUtil_);
     addCounter(L"\\Processor Information(_Total)\\% Processor Performance", pdhCpuPerf_);
     addCounter(L"\\Processor Information(_Total)\\% Privileged Time",       pdhCpuPriv_);
+    addCounter(L"\\Processor Information(_Total)\\% User Time",             pdhCpuUser_);
+    addCounter(L"\\Processor Information(_Total)\\Interrupts/sec",          pdhCpuIntr_);
+    addCounter(L"\\Processor Information(_Total)\\DPCs Queued/sec",         pdhCpuDpc_);
+    addCounter(L"\\System\\Context Switches/sec",                           pdhSysCtxSw_);
+    addCounter(L"\\System\\System Calls/sec",                               pdhSysCalls_);
+    addCounter(L"\\Memory\\Page Faults/sec",                                pdhMemFaults_);
+    addCounter(L"\\Memory\\Pages Input/sec",                                pdhMemHardF_);
     addCounter(L"\\Energy Meter(RAPL_Package0_PKG)\\Power",                 pdhRaplPkg_);
     addCounter(L"\\Thermal Zone Information(*)\\Temperature",               pdhThermals_);
     addCounter(L"\\GPU Engine(*)\\Utilization Percentage",                  pdhGpuEngine_);
@@ -358,6 +580,13 @@ void SystemMonitor::ShutdownPdhCounters() {
         pdhCpuUtil_   = nullptr;
         pdhCpuPerf_   = nullptr;
         pdhCpuPriv_   = nullptr;
+        pdhCpuUser_   = nullptr;
+        pdhCpuIntr_   = nullptr;
+        pdhCpuDpc_    = nullptr;
+        pdhSysCtxSw_  = nullptr;
+        pdhSysCalls_  = nullptr;
+        pdhMemFaults_ = nullptr;
+        pdhMemHardF_  = nullptr;
         pdhRaplPkg_   = nullptr;
         pdhThermals_  = nullptr;
         pdhGpuEngine_ = nullptr;
@@ -412,6 +641,13 @@ void SystemMonitor::PollOnce() {
             if (ex.history.size() > kMaxHistorySamples) {
                 ex.history.erase(ex.history.begin(),
                                  ex.history.begin() + (ex.history.size() - kMaxHistorySamples));
+            }
+            // Append each incoming single-sample metric track into ex.metricTracks
+            for (const auto& mt : c.metricTracks) {
+                if (!mt.values.empty()) {
+                    UpsertTrackSample(ex.metricTracks, mt.key.c_str(), mt.label.c_str(), mt.unit,
+                                      mt.values.back(), mt.valid.back());
+                }
             }
         }
     }
@@ -539,6 +775,25 @@ void SystemMonitor::PollCpu(std::vector<SysCompInfo>& out, uint64_t nowMs) {
     c.current.hasUtil2 = hasKernel;
     c.current.util2Pct = kernelPct;
 
+    auto readPdhDouble = [](void* h, double& outV) -> bool {
+        if (!h) return false;
+        PDH_FMT_COUNTERVALUE v{};
+        if (PdhGetFormattedCounterValue(static_cast<PDH_HCOUNTER>(h), PDH_FMT_DOUBLE, nullptr, &v) == ERROR_SUCCESS &&
+            v.CStatus == ERROR_SUCCESS) {
+            outV = v.doubleValue;
+            return true;
+        }
+        return false;
+    };
+
+    double userPct = 0.0, intrSec = 0.0, dpcSec = 0.0, ctxSwSec = 0.0, sysCallsSec = 0.0;
+    bool hasUser  = readPdhDouble(pdhCpuUser_, userPct);
+    bool hasIntr  = readPdhDouble(pdhCpuIntr_, intrSec);
+    bool hasDpc   = readPdhDouble(pdhCpuDpc_,  dpcSec);
+    bool hasCtxSw = readPdhDouble(pdhSysCtxSw_, ctxSwSec);
+    bool hasCalls = readPdhDouble(pdhSysCalls_, sysCallsSec);
+    if (hasUser) userPct = std::clamp(userPct, 0.0, 100.0);
+
     PERFORMANCE_INFORMATION pi{};
     pi.cb = sizeof(pi);
     GetPerformanceInfo(&pi, sizeof(pi));
@@ -560,21 +815,46 @@ void SystemMonitor::PollCpu(std::vector<SysCompInfo>& out, uint64_t nowMs) {
     c.utilSeries1Name = L"Total CPU";
     c.utilSeries2Name = L"Kernel Time";
 
+    // Populate on-demand live metric tracks (clickable from spec sheet!)
+    UpsertTrackSample(c.metricTracks, L"cpu.util",    L"CPU Utilization",      MetricUnit::Percent,     cpuPct,                              hasCpuPct);
+    UpsertTrackSample(c.metricTracks, L"cpu.kernel",  L"Kernel Time",          MetricUnit::Percent,     kernelPct,                           hasKernel);
+    UpsertTrackSample(c.metricTracks, L"cpu.user",    L"User Time",            MetricUnit::Percent,     userPct,                             hasUser);
+    UpsertTrackSample(c.metricTracks, L"cpu.clock",   L"CPU Clock Speed",      MetricUnit::GHz,         curGhz,                              curGhz > 0.0);
+    UpsertTrackSample(c.metricTracks, L"cpu.power",   L"Package Power",        MetricUnit::Watts,       c.current.powerWatts,                c.current.hasPower);
+    UpsertTrackSample(c.metricTracks, L"cpu.temp",    L"CPU Temperature",      MetricUnit::TempC,       c.current.tempC,                     c.current.hasTemp);
+    UpsertTrackSample(c.metricTracks, L"cpu.procs",   L"Processes",            MetricUnit::Count,       static_cast<double>(pi.ProcessCount), true);
+    UpsertTrackSample(c.metricTracks, L"cpu.threads", L"Threads",              MetricUnit::Count,       static_cast<double>(pi.ThreadCount),  true);
+    UpsertTrackSample(c.metricTracks, L"cpu.handles", L"Handles",              MetricUnit::Count,       static_cast<double>(pi.HandleCount),  true);
+    UpsertTrackSample(c.metricTracks, L"cpu.ctxsw",   L"Context Switches / s", MetricUnit::CountPerSec, ctxSwSec,                            hasCtxSw);
+    UpsertTrackSample(c.metricTracks, L"cpu.syscalls",L"System Calls / s",     MetricUnit::CountPerSec, sysCallsSec,                         hasCalls);
+    UpsertTrackSample(c.metricTracks, L"cpu.intr",    L"Interrupts / s",       MetricUnit::CountPerSec, intrSec,                             hasIntr);
+    UpsertTrackSample(c.metricTracks, L"cpu.dpc",     L"DPCs Queued / s",      MetricUnit::CountPerSec, dpcSec,                              hasDpc);
+
     c.details = {
-        { L"Utilization",        c.utilSummary },
-        { L"Speed",              spdBuf },
-        { L"Base Speed",         baseBuf },
-        { L"Sockets",            std::to_wstring(cpuSockets_) },
-        { L"Cores",              std::to_wstring(cpuPhysCores_) },
-        { L"Logical Processors", std::to_wstring(cpuLogProcs_) },
-        { L"Virtualization",     cpuVirtEnabled_ ? L"Enabled" : L"Disabled" },
-        { L"L1 Cache",           FormatCacheSize(cpuL1Bytes_) },
-        { L"L2 Cache",           FormatCacheSize(cpuL2Bytes_) },
-        { L"L3 Cache",           FormatCacheSize(cpuL3Bytes_) },
-        { L"Processes",          std::to_wstring(pi.ProcessCount) },
-        { L"Threads",            std::to_wstring(pi.ThreadCount) },
-        { L"Handles",            std::to_wstring(pi.HandleCount) },
-        { L"Up Time",            FormatUptime(nowMs) }
+        { L"Utilization",        c.utilSummary,                                              L"cpu.util" },
+        { L"Clock Speed",        spdBuf,                                                     L"cpu.clock" },
+        { L"Kernel Time",        FormatPercent(kernelPct, hasKernel),                        L"cpu.kernel" },
+        { L"User Time",          FormatPercent(userPct, hasUser),                            L"cpu.user" },
+        { L"Package Power",      c.powerSummary,                                             L"cpu.power" },
+        { L"Temperature",        c.tempSummary,                                              L"cpu.temp" },
+        { L"Processes",          std::to_wstring(pi.ProcessCount),                           L"cpu.procs" },
+        { L"Threads",            std::to_wstring(pi.ThreadCount),                            L"cpu.threads" },
+        { L"Handles",            std::to_wstring(pi.HandleCount),                            L"cpu.handles" },
+        { L"Context Switches/s", FormatMetricValue(ctxSwSec, MetricUnit::CountPerSec, hasCtxSw), L"cpu.ctxsw" },
+        { L"System Calls/s",     FormatMetricValue(sysCallsSec, MetricUnit::CountPerSec, hasCalls), L"cpu.syscalls" },
+        { L"Interrupts/s",       FormatMetricValue(intrSec, MetricUnit::CountPerSec, hasIntr), L"cpu.intr" },
+        { L"DPC Rate/s",         FormatMetricValue(dpcSec, MetricUnit::CountPerSec, hasDpc), L"cpu.dpc" },
+        { L"Base Speed",         baseBuf,                                                    L"" },
+        { L"Cores / Logical",    std::to_wstring(cpuPhysCores_) + L" / " + std::to_wstring(cpuLogProcs_), L"" },
+        { L"Sockets",            std::to_wstring(cpuSockets_),                               L"" },
+        { L"Architecture",       cpuArch_,                                                   L"" },
+        { L"Virtualization",     cpuVirtEnabled_ ? L"Enabled" : L"Disabled",                 L"" },
+        { L"L1 / L2 / L3 Cache", FormatCacheSize(cpuL1Bytes_) + L" / " + FormatCacheSize(cpuL2Bytes_) + L" / " + FormatCacheSize(cpuL3Bytes_), L"" },
+        { L"Vendor",             cpuVendor_,                                                 L"" },
+        { L"Driver Version",     cpuDriverVer_,                                              L"" },
+        { L"Driver Date",        cpuDriverDate_,                                             L"" },
+        { L"Driver Provider",    cpuDriverProv_,                                             L"" },
+        { L"Up Time",            FormatUptime(nowMs),                                        L"" }
     };
 
     out.push_back(std::move(c));
@@ -588,7 +868,9 @@ void SystemMonitor::PollGpus(std::vector<SysCompInfo>& out, uint64_t nowMs) {
     std::unordered_map<std::wstring, double> gpuUtilByLuid;
     std::unordered_map<std::wstring, double> gpu3dByLuid;
     std::unordered_map<std::wstring, double> gpuCopyByLuid;
-    std::unordered_map<std::wstring, double> gpuVidByLuid;
+    std::unordered_map<std::wstring, double> gpuVidDecByLuid;
+    std::unordered_map<std::wstring, double> gpuVidEncByLuid;
+    std::unordered_map<std::wstring, double> gpuComputeByLuid;
 
     if (pdhGpuEngine_) {
         DWORD bufSize = 0, itemCount = 0;
@@ -605,26 +887,31 @@ void SystemMonitor::PollGpus(std::vector<SysCompInfo>& out, uint64_t nowMs) {
                     if (val <= 0.0) continue;
 
                     std::wstring inst = items[i].szName;
-                    // Instance format: pid_1234_luid_0x00000000_0x00012345_phys_0_eng_0_engtype_3D
                     size_t pos = inst.find(L"luid_");
                     if (pos == std::wstring::npos) continue;
                     size_t physPos = inst.find(L"_phys_", pos);
                     if (physPos == std::wstring::npos) continue;
-                    std::wstring luidKey = inst.substr(pos, physPos - pos); // e.g. luid_0x00000000_0x00012345
+                    std::wstring luidKey = inst.substr(pos, physPos - pos);
                     std::transform(luidKey.begin(), luidKey.end(), luidKey.begin(), ::towlower);
 
                     if (inst.find(L"engtype_3D") != std::wstring::npos) {
                         gpu3dByLuid[luidKey] += val;
                     } else if (inst.find(L"engtype_Copy") != std::wstring::npos) {
                         gpuCopyByLuid[luidKey] += val;
-                    } else if (inst.find(L"engtype_VideoDecode") != std::wstring::npos ||
-                               inst.find(L"engtype_VideoEncode") != std::wstring::npos) {
-                        gpuVidByLuid[luidKey] += val;
+                    } else if (inst.find(L"engtype_VideoDecode") != std::wstring::npos) {
+                        gpuVidDecByLuid[luidKey] += val;
+                    } else if (inst.find(L"engtype_VideoEncode") != std::wstring::npos) {
+                        gpuVidEncByLuid[luidKey] += val;
+                    } else if (inst.find(L"engtype_Compute") != std::wstring::npos ||
+                               inst.find(L"engtype_Cuda") != std::wstring::npos) {
+                        gpuComputeByLuid[luidKey] += val;
                     }
                     gpuUtilByLuid[luidKey] = std::max({gpuUtilByLuid[luidKey],
                                                        gpu3dByLuid[luidKey],
                                                        gpuCopyByLuid[luidKey],
-                                                       gpuVidByLuid[luidKey]});
+                                                       gpuVidDecByLuid[luidKey],
+                                                       gpuVidEncByLuid[luidKey],
+                                                       gpuComputeByLuid[luidKey]});
                 }
             }
         }
@@ -673,10 +960,12 @@ void SystemMonitor::PollGpus(std::vector<SysCompInfo>& out, uint64_t nowMs) {
                    static_cast<unsigned long>(desc.AdapterLuid.LowPart));
         std::wstring luidKey = luidKeyBuf;
 
-        double utilPct = std::clamp(gpuUtilByLuid[luidKey], 0.0, 100.0);
-        double d3dPct  = std::clamp(gpu3dByLuid[luidKey],   0.0, 100.0);
-        double copyPct = std::clamp(gpuCopyByLuid[luidKey], 0.0, 100.0);
-        double vidPct  = std::clamp(gpuVidByLuid[luidKey],  0.0, 100.0);
+        double utilPct    = std::clamp(gpuUtilByLuid[luidKey],    0.0, 100.0);
+        double d3dPct     = std::clamp(gpu3dByLuid[luidKey],      0.0, 100.0);
+        double copyPct    = std::clamp(gpuCopyByLuid[luidKey],    0.0, 100.0);
+        double vidDecPct  = std::clamp(gpuVidDecByLuid[luidKey],  0.0, 100.0);
+        double vidEncPct  = std::clamp(gpuVidEncByLuid[luidKey],  0.0, 100.0);
+        double computePct = std::clamp(gpuComputeByLuid[luidKey], 0.0, 100.0);
 
         double vramPct = (dedBudget > 0) ? std::clamp(static_cast<double>(dedUsed) * 100.0 / static_cast<double>(dedBudget), 0.0, 100.0) : 0.0;
 
@@ -720,24 +1009,61 @@ void SystemMonitor::PollGpus(std::vector<SysCompInfo>& out, uint64_t nowMs) {
         c.dataSeries2Name = L"Dedicated VRAM";
 
         wchar_t pciBuf[64];
-        swprintf_s(pciBuf, L"VEN_%04X & DEV_%04X", desc.VendorId, desc.DeviceId);
+        swprintf_s(pciBuf, L"VEN_%04X&DEV_%04X", desc.VendorId, desc.DeviceId);
+        std::wstring pciLower = ToLowerStr(pciBuf);
 
+        std::wstring drvVer = L"N/A", drvDate = L"N/A", drvProv = L"N/A", pciLoc = L"N/A";
+        for (const auto& drv : gpuDrivers_) {
+            if (drv.matchHint.find(pciLower) != std::wstring::npos) {
+                if (!drv.driverVersion.empty())  drvVer  = drv.driverVersion;
+                if (!drv.driverDate.empty())     drvDate = drv.driverDate;
+                if (!drv.driverProvider.empty()) drvProv = drv.driverProvider;
+                if (!drv.locationInfo.empty())   pciLoc  = drv.locationInfo;
+                break;
+            }
+        }
+
+        double memClkMhz = static_cast<double>(perf.memFreqHz) / 1e6;
         wchar_t memClkBuf[48];
-        if (perf.memFreqHz > 0) swprintf_s(memClkBuf, L"%.0f MHz", static_cast<double>(perf.memFreqHz) / 1e6);
+        if (perf.memFreqHz > 0) swprintf_s(memClkBuf, L"%.0f MHz", memClkMhz);
         else                    swprintf_s(memClkBuf, L"N/A");
 
+        wchar_t subsysBuf[32], revBuf[16];
+        swprintf_s(subsysBuf, L"0x%08X", desc.SubSysId);
+        swprintf_s(revBuf,    L"0x%02X", desc.Revision);
+
+        // On-demand click-to-graph tracks for EVERY GPU engine & sensor!
+        UpsertTrackSample(c.metricTracks, L"gpu.3d",      L"GPU 3D Engine",        MetricUnit::Percent,   d3dPct,                       true);
+        UpsertTrackSample(c.metricTracks, L"gpu.copy",    L"GPU Copy Engine",      MetricUnit::Percent,   copyPct,                      true);
+        UpsertTrackSample(c.metricTracks, L"gpu.viddec",  L"Video Decode Engine",  MetricUnit::Percent,   vidDecPct,                    true);
+        UpsertTrackSample(c.metricTracks, L"gpu.videnc",  L"Video Encode Engine",  MetricUnit::Percent,   vidEncPct,                    true);
+        UpsertTrackSample(c.metricTracks, L"gpu.compute", L"Compute / CUDA Engine",MetricUnit::Percent,   computePct,                   true);
+        UpsertTrackSample(c.metricTracks, L"gpu.vram",    L"Dedicated VRAM Used",  MetricUnit::BytesSize, static_cast<double>(dedUsed), true);
+        UpsertTrackSample(c.metricTracks, L"gpu.shared",  L"Shared GPU Memory",    MetricUnit::BytesSize, static_cast<double>(shrUsed), true);
+        UpsertTrackSample(c.metricTracks, L"gpu.temp",    L"GPU Temperature",      MetricUnit::TempC,     perf.tempC,                   perf.hasTemp);
+        UpsertTrackSample(c.metricTracks, L"gpu.power",   L"GPU Power",            MetricUnit::Watts,     perf.powerWatts,              perf.hasPowerW);
+        UpsertTrackSample(c.metricTracks, L"gpu.memclk",  L"GPU Memory Clock",     MetricUnit::MHz,       memClkMhz,                    perf.memFreqHz > 0);
+        UpsertTrackSample(c.metricTracks, L"gpu.fan",     L"GPU Fan Speed (RPM)",  MetricUnit::Count,     static_cast<double>(perf.fanRpm), perf.fanRpm > 0);
+
         c.details = {
-            { L"GPU Utilization",       FormatPercent(utilPct, true) },
-            { L"3D Engine",             FormatPercent(d3dPct, true) },
-            { L"Copy Engine",           FormatPercent(copyPct, true) },
-            { L"Video Decode/Encode",   FormatPercent(vidPct, true) },
-            { L"Dedicated GPU Memory",  FormatBytesSize(static_cast<double>(dedUsed)) + L" / " + FormatBytesSize(static_cast<double>(dedBudget)) },
-            { L"Shared GPU Memory",     FormatBytesSize(static_cast<double>(shrUsed)) + L" / " + FormatBytesSize(static_cast<double>(shrBudget)) },
-            { L"GPU Temperature",       c.tempSummary },
-            { L"GPU Power",             perf.hasPowerW ? c.powerSummary : (perf.hasPowerPct ? FormatPercent(perf.powerPct, true) + L" TDP" : L"N/A") },
-            { L"Memory Clock",          memClkBuf },
-            { L"Fan Speed",             perf.fanRpm > 0 ? (std::to_wstring(perf.fanRpm) + L" RPM") : L"N/A" },
-            { L"Hardware ID",           pciBuf }
+            { L"3D Engine",             FormatPercent(d3dPct, true),                                                                L"gpu.3d" },
+            { L"Copy Engine",           FormatPercent(copyPct, true),                                                               L"gpu.copy" },
+            { L"Video Decode",          FormatPercent(vidDecPct, true),                                                             L"gpu.viddec" },
+            { L"Video Encode",          FormatPercent(vidEncPct, true),                                                             L"gpu.videnc" },
+            { L"Compute / CUDA",        FormatPercent(computePct, true),                                                            L"gpu.compute" },
+            { L"Dedicated VRAM",        FormatBytesSize(static_cast<double>(dedUsed)) + L" / " + FormatBytesSize(static_cast<double>(dedBudget)), L"gpu.vram" },
+            { L"Shared GPU Memory",     FormatBytesSize(static_cast<double>(shrUsed)) + L" / " + FormatBytesSize(static_cast<double>(shrBudget)), L"gpu.shared" },
+            { L"GPU Temperature",       c.tempSummary,                                                                              L"gpu.temp" },
+            { L"GPU Power",             perf.hasPowerW ? c.powerSummary : (perf.hasPowerPct ? FormatPercent(perf.powerPct, true) + L" TDP" : L"N/A"), L"gpu.power" },
+            { L"Memory Clock",          memClkBuf,                                                                                  L"gpu.memclk" },
+            { L"Fan Speed",             perf.fanRpm > 0 ? (std::to_wstring(perf.fanRpm) + L" RPM") : L"N/A",                        L"gpu.fan" },
+            { L"Driver Version",        drvVer,                                                                                     L"" },
+            { L"Driver Date",           drvDate,                                                                                    L"" },
+            { L"Driver Provider",       drvProv,                                                                                    L"" },
+            { L"PCI Location",          pciLoc,                                                                                     L"" },
+            { L"Hardware ID",           pciBuf,                                                                                     L"" },
+            { L"Subsystem / Rev",       std::wstring(subsysBuf) + L" / " + revBuf,                                                  L"" },
+            { L"Adapter LUID",          luidKey,                                                                                    L"" }
         };
 
         out.push_back(std::move(c));
@@ -759,9 +1085,12 @@ void SystemMonitor::PollDisks(std::vector<SysCompInfo>& out, uint64_t nowMs) {
                                     nullptr, OPEN_EXISTING, 0, nullptr);
         if (hDrive == INVALID_HANDLE_VALUE) continue;
 
-        // 1. Model & Bus Type
-        std::wstring model = L"Physical Disk " + std::to_wstring(driveIdx);
-        std::wstring busStr = L"Storage";
+        // 1. Model, Firmware, Serial & Bus Type
+        std::wstring model    = L"Physical Disk " + std::to_wstring(driveIdx);
+        std::wstring busStr   = L"Storage";
+        std::wstring fwRev    = L"N/A";
+        std::wstring serialNo = L"N/A";
+        bool         removable = false;
         STORAGE_PROPERTY_QUERY q{};
         q.PropertyId = StorageDeviceProperty;
         q.QueryType  = PropertyStandardQuery;
@@ -771,19 +1100,34 @@ void SystemMonitor::PollDisks(std::vector<SysCompInfo>& out, uint64_t nowMs) {
                             &q, sizeof(q), propBuf.data(), static_cast<DWORD>(propBuf.size()),
                             &bytesRet, nullptr)) {
             auto* desc = reinterpret_cast<PSTORAGE_DEVICE_DESCRIPTOR>(propBuf.data());
-            busStr = BusTypeToString(desc->BusType);
+            busStr    = BusTypeToString(desc->BusType);
+            removable = (desc->RemovableMedia != FALSE);
             if (desc->ProductIdOffset > 0 && desc->ProductIdOffset < propBuf.size()) {
                 std::wstring prod = AnsiToWide(reinterpret_cast<const char*>(propBuf.data() + desc->ProductIdOffset));
                 if (!prod.empty()) model = prod;
             }
+            if (desc->ProductRevisionOffset > 0 && desc->ProductRevisionOffset < propBuf.size()) {
+                std::wstring rev = AnsiToWide(reinterpret_cast<const char*>(propBuf.data() + desc->ProductRevisionOffset));
+                if (!rev.empty()) fwRev = rev;
+            }
+            if (desc->SerialNumberOffset > 0 && desc->SerialNumberOffset < propBuf.size()) {
+                std::wstring sn = AnsiToWide(reinterpret_cast<const char*>(propBuf.data() + desc->SerialNumberOffset));
+                if (!sn.empty()) serialNo = sn;
+            }
         }
 
-        // 2. Capacity
+        // 2. Capacity & Sector Geometry
         GET_LENGTH_INFORMATION lenInfo{};
         uint64_t capBytes = 0;
         if (DeviceIoControl(hDrive, IOCTL_DISK_GET_LENGTH_INFO,
                             nullptr, 0, &lenInfo, sizeof(lenInfo), &bytesRet, nullptr)) {
             capBytes = static_cast<uint64_t>(lenInfo.Length.QuadPart);
+        }
+        DWORD bytesPerSector = 0;
+        DISK_GEOMETRY_EX geom{};
+        if (DeviceIoControl(hDrive, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                            nullptr, 0, &geom, sizeof(geom), &bytesRet, nullptr)) {
+            bytesPerSector = geom.Geometry.BytesPerSector;
         }
 
         // 3. Live Disk Performance (Active %, Read/Write Speed, Response Time, IOPS)
@@ -893,20 +1237,55 @@ void SystemMonitor::PollDisks(std::vector<SysCompInfo>& out, uint64_t nowMs) {
         c.dataSeries1Name = L"Write (To)";
         c.dataSeries2Name = L"Read (Fro)";
 
-        wchar_t respBuf[32], iopsBuf[48];
-        swprintf_s(respBuf, L"%.2f ms", avgRespMs);
-        swprintf_s(iopsBuf, L"R: %.0f / W: %.0f", readIops, writeIops);
+        wchar_t respBuf[32], rIopsBuf[32], wIopsBuf[32];
+        swprintf_s(respBuf,  L"%.2f ms", avgRespMs);
+        swprintf_s(rIopsBuf, L"%.0f /s", readIops);
+        swprintf_s(wIopsBuf, L"%.0f /s", writeIops);
+
+        std::wstring drvVer = L"N/A", drvDate = L"N/A", drvProv = L"N/A";
+        std::wstring modelLower = ToLowerStr(model);
+        for (const auto& drv : diskDrivers_) {
+            if (!modelLower.empty() && drv.matchHint.find(modelLower.substr(0, std::min<size_t>(10, modelLower.size()))) != std::wstring::npos) {
+                if (!drv.driverVersion.empty())  drvVer  = drv.driverVersion;
+                if (!drv.driverDate.empty())     drvDate = drv.driverDate;
+                if (!drv.driverProvider.empty()) drvProv = drv.driverProvider;
+                break;
+            }
+        }
+        if (drvVer == L"N/A" && driveIdx < static_cast<int>(diskDrivers_.size())) {
+            const auto& drv = diskDrivers_[static_cast<size_t>(driveIdx)];
+            if (!drv.driverVersion.empty())  drvVer  = drv.driverVersion;
+            if (!drv.driverDate.empty())     drvDate = drv.driverDate;
+            if (!drv.driverProvider.empty()) drvProv = drv.driverProvider;
+        }
+
+        UpsertTrackSample(c.metricTracks, L"disk.active", L"Disk Active Time",  MetricUnit::Percent,      activePct,                    hasPerf);
+        UpsertTrackSample(c.metricTracks, L"disk.read",   L"Disk Read Speed",   MetricUnit::BytesPerSec,  readBps,                      hasPerf);
+        UpsertTrackSample(c.metricTracks, L"disk.write",  L"Disk Write Speed",  MetricUnit::BytesPerSec,  writeBps,                     hasPerf);
+        UpsertTrackSample(c.metricTracks, L"disk.resp",   L"Avg Response Time", MetricUnit::Milliseconds, avgRespMs,                    hasPerf);
+        UpsertTrackSample(c.metricTracks, L"disk.riops",  L"Read IOPS",         MetricUnit::CountPerSec,  readIops,                     hasPerf);
+        UpsertTrackSample(c.metricTracks, L"disk.wiops",  L"Write IOPS",        MetricUnit::CountPerSec,  writeIops,                    hasPerf);
+        UpsertTrackSample(c.metricTracks, L"disk.queue",  L"Queue Depth",       MetricUnit::Count,        static_cast<double>(queueDepth), hasPerf);
+        UpsertTrackSample(c.metricTracks, L"disk.temp",   L"Drive Temperature", MetricUnit::TempC,        tempC,                        hasTemp);
 
         c.details = {
-            { L"Active Time",           c.utilSummary },
-            { L"Read Speed",            FormatBytesPerSec(readBps, hasPerf) },
-            { L"Write Speed",           FormatBytesPerSec(writeBps, hasPerf) },
-            { L"Avg Response Time",     respBuf },
-            { L"IOPS (Read / Write)",   iopsBuf },
-            { L"Queue Depth",           std::to_wstring(queueDepth) },
-            { L"Capacity",              capBytes > 0 ? FormatBytesSize(static_cast<double>(capBytes)) : L"N/A" },
-            { L"Bus Type",              busStr },
-            { L"Temperature",           c.tempSummary }
+            { L"Active Time",       c.utilSummary,                                               L"disk.active" },
+            { L"Read Speed",        FormatBytesPerSec(readBps, hasPerf),                         L"disk.read" },
+            { L"Write Speed",       FormatBytesPerSec(writeBps, hasPerf),                        L"disk.write" },
+            { L"Avg Response Time", respBuf,                                                     L"disk.resp" },
+            { L"Read IOPS",         rIopsBuf,                                                    L"disk.riops" },
+            { L"Write IOPS",        wIopsBuf,                                                    L"disk.wiops" },
+            { L"Queue Depth",       std::to_wstring(queueDepth),                                 L"disk.queue" },
+            { L"Temperature",       c.tempSummary,                                               L"disk.temp" },
+            { L"Capacity",          capBytes > 0 ? FormatBytesSize(static_cast<double>(capBytes)) : L"N/A", L"" },
+            { L"Bus Type",          busStr,                                                      L"" },
+            { L"Firmware Revision", fwRev,                                                       L"" },
+            { L"Serial Number",     serialNo,                                                    L"" },
+            { L"Sector Size",       bytesPerSector > 0 ? (std::to_wstring(bytesPerSector) + L" B") : L"N/A", L"" },
+            { L"Removable",         removable ? L"Yes" : L"No",                                  L"" },
+            { L"Driver Version",    drvVer,                                                      L"" },
+            { L"Driver Date",       drvDate,                                                     L"" },
+            { L"Driver Provider",   drvProv,                                                     L"" }
         };
 
         out.push_back(std::move(c));
@@ -972,15 +1351,52 @@ void SystemMonitor::PollMemory(std::vector<SysCompInfo>& out, uint64_t nowMs) {
     c.dataSeries1Name = L"Committed";
     c.dataSeries2Name = L"In Use";
 
+    double pageFaults = 0.0, hardFaults = 0.0;
+    bool hasPF = false, hasHF = false;
+    if (pdhMemFaults_) {
+        PDH_FMT_COUNTERVALUE v{};
+        if (PdhGetFormattedCounterValue(static_cast<PDH_HCOUNTER>(pdhMemFaults_), PDH_FMT_DOUBLE, nullptr, &v) == ERROR_SUCCESS &&
+            v.CStatus == ERROR_SUCCESS) { pageFaults = v.doubleValue; hasPF = true; }
+    }
+    if (pdhMemHardF_) {
+        PDH_FMT_COUNTERVALUE v{};
+        if (PdhGetFormattedCounterValue(static_cast<PDH_HCOUNTER>(pdhMemHardF_), PDH_FMT_DOUBLE, nullptr, &v) == ERROR_SUCCESS &&
+            v.CStatus == ERROR_SUCCESS) { hardFaults = v.doubleValue; hasHF = true; }
+    }
+
+    double hwReserved = std::max(0.0, installedBytes - totalPhys);
+
+    UpsertTrackSample(c.metricTracks, L"mem.load",     L"Physical RAM Load %", MetricUnit::Percent,     memPct,      true);
+    UpsertTrackSample(c.metricTracks, L"mem.inuse",    L"Memory In Use",       MetricUnit::BytesSize,   inUsePhys,   true);
+    UpsertTrackSample(c.metricTracks, L"mem.avail",    L"Available Memory",    MetricUnit::BytesSize,   availPhys,   true);
+    UpsertTrackSample(c.metricTracks, L"mem.commit",   L"Committed Memory",    MetricUnit::BytesSize,   commitTotal, true);
+    UpsertTrackSample(c.metricTracks, L"mem.cached",   L"Cached Memory",       MetricUnit::BytesSize,   cachedBytes, true);
+    UpsertTrackSample(c.metricTracks, L"mem.paged",    L"Paged Pool",          MetricUnit::BytesSize,   pagedPool,   true);
+    UpsertTrackSample(c.metricTracks, L"mem.nonpaged", L"Non-Paged Pool",      MetricUnit::BytesSize,   nonPaged,    true);
+    UpsertTrackSample(c.metricTracks, L"mem.pfaults",  L"Page Faults / s",     MetricUnit::CountPerSec, pageFaults,  hasPF);
+    UpsertTrackSample(c.metricTracks, L"mem.hfaults",  L"Hard Faults / s",     MetricUnit::CountPerSec, hardFaults,  hasHF);
+
+    c.shortSubtitle = FormatBytesSize(installedBytes) +
+                      (ramType_ != L"N/A" ? (L" " + ramType_) : L"") +
+                      (ramSpeed_ != L"N/A" ? (L" @ " + ramSpeed_) : L"");
+
     c.details = {
-        { L"In Use",            FormatBytesSize(inUsePhys) + L" (" + FormatPercent(memPct, true) + L")" },
-        { L"Available",         FormatBytesSize(availPhys) },
-        { L"Total Usable RAM",  FormatBytesSize(totalPhys) },
-        { L"Installed RAM",     FormatBytesSize(installedBytes) },
-        { L"Committed",         FormatBytesSize(commitTotal) + L" / " + FormatBytesSize(commitLimit) },
-        { L"Cached",            FormatBytesSize(cachedBytes) },
-        { L"Paged Pool",        FormatBytesSize(pagedPool) },
-        { L"Non-Paged Pool",    FormatBytesSize(nonPaged) }
+        { L"In Use",            FormatBytesSize(inUsePhys) + L" (" + FormatPercent(memPct, true) + L")", L"mem.inuse" },
+        { L"Available",         FormatBytesSize(availPhys),                                              L"mem.avail" },
+        { L"Committed",         FormatBytesSize(commitTotal) + L" / " + FormatBytesSize(commitLimit),    L"mem.commit" },
+        { L"Cached",            FormatBytesSize(cachedBytes),                                            L"mem.cached" },
+        { L"Paged Pool",        FormatBytesSize(pagedPool),                                              L"mem.paged" },
+        { L"Non-Paged Pool",    FormatBytesSize(nonPaged),                                               L"mem.nonpaged" },
+        { L"Page Faults/s",     FormatMetricValue(pageFaults, MetricUnit::CountPerSec, hasPF),           L"mem.pfaults" },
+        { L"Hard Faults/s",     FormatMetricValue(hardFaults, MetricUnit::CountPerSec, hasHF),           L"mem.hfaults" },
+        { L"Memory Type",       ramType_,                                                                L"" },
+        { L"Memory Speed",      ramSpeed_,                                                               L"" },
+        { L"Form Factor",       ramFormFactor_,                                                          L"" },
+        { L"Slots Used",        ramSlotsUsed_,                                                           L"" },
+        { L"Manufacturer",      ramManufacturer_,                                                        L"" },
+        { L"Installed RAM",     FormatBytesSize(installedBytes),                                         L"" },
+        { L"Hardware Reserved", FormatBytesSize(hwReserved),                                             L"" },
+        { L"Page Size",         std::to_wstring(static_cast<uint64_t>(pageBytes)) + L" B",               L"" }
     };
 
     out.push_back(std::move(c));
